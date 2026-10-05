@@ -1,0 +1,51 @@
+{
+  "name": "ffxiv-timeline",
+  "version": "1.0.0",
+  "description": "FF14 技能循环时间轴",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "author": "FF14 Timeline",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "desktop": "electron .",
+    "pack": "npm run build && electron-builder --win --dir"
+  },
+  "dependencies": {
+    "html-to-image": "^1.11.13",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "electron": "^35.7.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "local.ffxiv.timeline",
+    "productName": "FF14 Timeline",
+    "asar": true,
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "portable",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "FF14-Timeline.exe"
+    }
+  }
+}

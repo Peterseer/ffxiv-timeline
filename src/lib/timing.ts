@@ -1,5 +1,6 @@
-import type { Action, GcdEntry, PrepullAbility } from "../types";
+import type { Action, GcdEntry, PrepullAbility, WeaveEntry } from "../types";
 import { castSpeedEffect } from "./buffs";
+import { hasteTime, JobSpeed, passiveHaste } from "./haste";
 
 const EPS = 1e-4;
 
@@ -15,7 +16,7 @@ export function fmtTime(n: number) {
 }
 
 export function isGcd(action: Action) {
-  return action.category === "weaponskill" || action.category === "spell";
+  return !action.pet && (action.fixedGcd != null || action.category === "weaponskill" || action.category === "spell");
 }
 
 /**
@@ -58,17 +59,16 @@ export function visualTimeScale(points: { time: number; footprint: number }[]): 
 /** A listed recast at or under this value is the skill's own GCD, not a separate cooldown. */
 const GCD_RECAST_CEILING = 10;
 
-export function gcdInterval(action: Action, weaponGcd: number, spellGcd: number) {
+export function gcdInterval(action: Action, weaponGcd: number, spellGcd: number, level = 100) {
+  if (action.fixedGcd != null) return action.fixedGcd;
   const speed = action.category === "spell" ? spellGcd : weaponGcd;
-  if (action.recast > 0 && action.recast <= GCD_RECAST_CEILING) {
-    return round2(action.recast * (speed / 2.5));
-  }
-  return round2(speed);
+  const recast = action.recast > 0 && action.recast <= GCD_RECAST_CEILING ? action.recast : 2.5;
+  return hasteTime(round2(recast * speed / 2.5), passiveHaste(action.jobId, level));
 }
 
-export function castLength(action: Action, spellGcd: number, instant: boolean) {
-  if (instant || action.cast <= 0 || action.category !== "spell") return 0;
-  return round2(action.cast * (spellGcd / 2.5));
+export function castLength(action: Action, speedGcd: number, instant: boolean, level = 100) {
+  if (instant || action.cast <= 0 || !isGcd(action)) return 0;
+  return hasteTime(round2(action.cast * speedGcd / 2.5), passiveHaste(action.jobId, level));
 }
 
 export type WeavePlan = {
@@ -77,6 +77,7 @@ export type WeavePlan = {
   faces: Action[];
   time: number;
   lock: number;
+  slot: number;
   clips: boolean;
 };
 
@@ -93,8 +94,11 @@ export type GcdPlan = {
   baseCast: number;
   windowStart: number;
   windowEnd: number;
+  /** The next scheduled GCD before any overflow from legacy entries. */
+  weaveEnd: number;
   slots: number;
   weaves: WeavePlan[];
+  pets: WeavePlan[];
   clip: number;
 };
 
@@ -222,54 +226,110 @@ function timedGcd(action: Action, entry: GcdEntry, time: number, baseCast: numbe
 function simulateCasts(
   drafts: { entry: GcdEntry; action: Action; baseCast: number; span: number }[],
   previousCasts: number[], previousSpans: number[], prefix: number,
-  actions: Map<string, Action>, weaveLock: number, prepullPlans: PrepullPlan[],
+  actions: Map<string, Action>, weaveLock: number, prepullPlans: PrepullPlan[], level: number,
 ) {
   const preTimes = placePrepulls(
     drafts.slice(0, prefix).map((draft, index) => ({ entry: draft.entry, span: previousSpans[index] })),
     previousCasts.slice(0, prefix),
   );
   const windows: TimingWindow[] = [];
-  for (const item of [...prepullPlans].sort((left, right) => left.time - right.time))
+  const speed = new JobSpeed(level);
+  for (const item of [...prepullPlans].sort((left, right) => left.time - right.time)) {
     activateWindow(windows, item.action, item.entry.id, item.time + item.lock, item.entry.buffSeconds);
+    speed.ability(item.action, round2(item.time + item.lock), item.entry);
+  }
   const gcds: GcdPlan[] = [], casts: number[] = [], spans: number[] = [];
   let cursor = 0, pullIndex = 0;
+  let abilityReady = -Infinity;
   for (let draftIndex = 0; draftIndex < drafts.length; draftIndex++) {
     const { entry, action, baseCast, span: baseSpan } = drafts[draftIndex];
     const time = round2(draftIndex < prefix ? preTimes[draftIndex] : Math.max(0, cursor));
-    const { cast, span } = timedGcd(action, entry, time, baseCast, baseSpan, windows);
+    const haste = speed.at(action, time);
+    const { cast, span } = timedGcd(action, entry, time, hasteTime(baseCast, haste), hasteTime(baseSpan, haste), windows);
     casts.push(cast); spans.push(span);
-    const windowStart = round2(time + cast);
+    const castEnd = round2(time + cast);
+    const windowStart = Math.max(castEnd, abilityReady);
     const naturalEnd = round2(time + span);
-    const slots = weaveSlots(Math.max(0, naturalEnd - windowStart), weaveLock);
+    speed.gcd(action, entry.id, time, castEnd);
+    const weaveEnd = round2(preTimes[draftIndex + 1] ?? (draftIndex === prefix - 1 && draftIndex + 1 < drafts.length ? Math.max(0, naturalEnd) : naturalEnd));
+    const slots = action.fixedGcd === 0.5 ? 0 : weaveSlots(weaveEnd - windowStart, weaveLock);
+    const latest = round2(weaveEnd - WEAVE_MARGIN);
     let previousEnd = windowStart;
+    let occupiedUntil = Math.max(castEnd, naturalEnd);
     const weaves: WeavePlan[] = [];
-    for (const weave of entry.weaves) {
-      const wAction = actions.get(weave.actionId);
-      if (!wAction) continue;
-      const lock = wAction.animationLock || weaveLock;
-      const savedSlot = Number.isFinite(weave.slot) ? Math.max(0, Math.floor(weave.slot!)) : 0;
-      // With two abilities, their order fills the two equal sections of the available interval.
-      const slot = entry.weaves.length >= 2 ? weaves.length : savedSlot;
+    const pets: WeavePlan[] = [];
+    const players: { weave: WeaveEntry; action: Action; lock: number }[] = [];
+    for (const w of entry.weaves) {
+      const a = actions.get(w.actionId);
+      if (!a) continue;
+      if (a.pet) {
+        const offset = w.offset ?? (pets.length + 1) * 0.3;
+        pets.push({ id: w.id, action: a, faces: facesOf(actions, a, w.alts), time: round2(Math.max(time, Math.min(time + offset, latest))), lock: 0, slot: -1, clips: false });
+      } else players.push({ weave: w, action: a, lock: a.animationLock || weaveLock });
+    }
+    for (const [i, { weave, action: wAction, lock }] of players.entries()) {
+      const savedSlot = Math.min(Math.max(0, slots - 1), Math.max(0, Math.floor(weave.slot ?? 0)));
+      const slot = players.length >= 2 ? i : savedSlot;
       const exceedsSlots = slot >= slots;
-      const centeredStart = exceedsSlots ? naturalEnd : weaveSlotCenter(windowStart, naturalEnd, slots, slot) - lock / 2;
-      const wTime = round2(Math.max(previousEnd, centeredStart));
+      let desired = exceedsSlots ? weaveEnd : weaveSlotCenter(windowStart, weaveEnd, slots, slot) - lock / 2;
+      if (!exceedsSlots) {
+        if (weave.offset != null) desired = time + weave.offset;
+        let maximum = latest;
+        const next = players[i + 1]?.weave;
+        if (next && i + 1 < slots) maximum = Math.min(latest, next.offset != null ? time + next.offset : latest) - lock;
+        desired = Math.min(desired, maximum);
+      }
+      const wTime = round2(Math.max(previousEnd, desired));
       previousEnd = round2(wTime + lock);
+      const clips = exceedsSlots || wTime > latest + EPS;
+      // A manual press up to the 0.25s cutoff is legal. Its remaining lock still
+      // separates consecutive abilities, but does not move the GCD being planned.
+      if (clips) occupiedUntil = Math.max(occupiedUntil, previousEnd);
+      const displaySlot = slots > 1 && players.length === 1 && weave.offset != null
+        ? Math.min(slots - 1, Math.floor((wTime + lock / 2 - windowStart) / (weaveEnd - windowStart) * slots))
+        : slot;
       weaves.push({
         id: weave.id, action: wAction, faces: facesOf(actions, wAction, weave.alts),
-        time: wTime, lock, clips: exceedsSlots || wTime + lock > naturalEnd + 0.02,
+        time: wTime, lock, slot: displaySlot, clips,
       });
-      activateWindow(windows, wAction, weave.id, wTime + lock, weave.buffSeconds ?? null);
+      activateWindow(windows, wAction, weave.id, previousEnd, weave.buffSeconds ?? null);
+      speed.ability(wAction, previousEnd, weave);
     }
-    const clip = round2(Math.max(0, previousEnd - naturalEnd));
+    if (weaves.length) abilityReady = previousEnd;
+    const clip = round2(Math.max(0, occupiedUntil - naturalEnd));
     const windowEnd = round2(naturalEnd + clip);
     cursor = Math.max(cursor, windowEnd);
     const index = time < -0.01 ? 0 : ++pullIndex;
     gcds.push({
       entry, action, faces: facesOf(actions, action, entry.alts), index,
-      time, span, cast, baseCast, windowStart, windowEnd, slots, weaves, clip,
+      time, span, cast, baseCast, windowStart, windowEnd, weaveEnd, slots, weaves, pets, clip,
     });
   }
-  return { gcds, windows, casts, spans };
+  return { gcds, windows, casts, spans, speed };
+}
+export const WEAVE_MARGIN = 0.25;
+
+/** Allowed press times, in seconds from the parent GCD, between two neighbours. */
+export function weaveRange(plan: GcdPlan, before?: WeavePlan, after?: WeavePlan, lock = 0) {
+  const min = Math.max(plan.windowStart, before ? before.time + before.lock : plan.windowStart);
+  const max = Math.min(plan.weaveEnd - WEAVE_MARGIN, after ? after.time - lock : Infinity);
+  return { min: round2(min - plan.time), max: round2(max - plan.time) };
+}
+
+/** Pick the nearest legal gap; do not move an already placed neighbour during a drag. */
+export function weaveDrop(plan: GcdPlan, desired: number, lock: number, movingId?: string) {
+  const others = plan.weaves.filter(w => w.id !== movingId);
+  if (others.length >= plan.slots) return null;
+  let best: { offset: number; beforeWeaveId: string | null } | null = null;
+  for (let i = 0; i <= others.length; i++) {
+    const { min, max } = weaveRange(plan, others[i - 1], others[i], lock);
+    if (max < min) continue;
+    const offset = round2(Math.max(min, Math.min(max, desired)));
+    if (!best || Math.abs(offset - desired) < Math.abs(best.offset - desired)) {
+      best = { offset, beforeWeaveId: others[i]?.id ?? null };
+    }
+  }
+  return best;
 }
 /** Center of an evenly divided ability slot within the available GCD interval. */
 export function weaveSlotCenter(start: number, end: number, slots: number, slot: number) {
@@ -285,7 +345,7 @@ function planPrepulls(prepulls: PrepullAbility[], actions: Map<string, Action>, 
   return prepulls.flatMap((entry) => {
     const action = actions.get(entry.actionId);
     if (!action || isGcd(action)) return [];
-    const lock = action.animationLock || weaveLock;
+    const lock = action.pet ? 0 : action.animationLock || weaveLock;
     return [{ entry, action, faces: facesOf(actions, action, entry.alts), time: round2(-entry.lead), lock }];
   });
 }
@@ -298,33 +358,30 @@ export function planTimeline(
   weaveLock: number,
   labelOf: (action: Action) => string,
   prepulls: PrepullAbility[] = [],
+  level = 100,
 ): { gcds: GcdPlan[]; buffs: BuffPlan[]; prepulls: PrepullPlan[] } {
-  const prefix = (() => {
-    let n = 0;
-    while (n < entries.length && entries[n].prepull) n++;
-    return n;
-  })();
-
   const drafts: { entry: GcdEntry; action: Action; baseCast: number; span: number }[] = [];
   for (const entry of entries) {
     const action = actions.get(entry.actionId);
     if (!action || !isGcd(action)) continue;
     drafts.push({
       entry, action,
-      baseCast: castLength(action, spellGcd, entry.instant),
-      span: gcdInterval(action, weaponGcd, spellGcd),
+      baseCast: castLength(action, action.category === "spell" ? spellGcd : weaponGcd, entry.instant, level),
+      span: gcdInterval(action, weaponGcd, spellGcd, level),
     });
   }
+  const firstPostPull = drafts.findIndex(d => !d.entry.prepull);
+  const prefix = firstPostPull < 0 ? drafts.length : firstPostPull;
   const prepullPlans = planPrepulls(prepulls, actions, weaveLock);
   let casts = drafts.map((draft) => draft.baseCast);
   let spans = drafts.map((draft) => draft.span);
-  let result = simulateCasts(drafts, casts, spans, prefix, actions, weaveLock, prepullPlans);
+  let result = simulateCasts(drafts, casts, spans, prefix, actions, weaveLock, prepullPlans, level);
   for (let pass = 0; pass < 8; pass++) {
     const stable = result.casts.every((cast, index) => Math.abs(cast - casts[index]) < 0.001)
       && result.spans.every((span, index) => Math.abs(span - spans[index]) < 0.001);
     if (stable) break;
     casts = result.casts; spans = result.spans;
-    result = simulateCasts(drafts, casts, spans, prefix, actions, weaveLock, prepullPlans);
+    result = simulateCasts(drafts, casts, spans, prefix, actions, weaveLock, prepullPlans, level);
   }
   const { gcds, windows } = result;
   const buffs: BuffPlan[] = [];
@@ -376,14 +433,24 @@ export function planTimeline(
   for (const item of prepullPlans) {
     pushBuff(item.entry.id, item.action, item.entry.buffSeconds, item.time + item.lock);
   }
+  const hasteSources = new Set(result.speed.buffs.map(b => b.sourceId));
   for (const gcd of gcds) {
     const gcdReady = gcd.time + gcd.cast;
-    pushBuff(gcd.entry.id, gcd.action, gcd.entry.buffSeconds, gcdReady);
-    for (const weave of gcd.weaves) {
+    if (!hasteSources.has(gcd.entry.id)) pushBuff(gcd.entry.id, gcd.action, gcd.entry.buffSeconds, gcdReady);
+    for (const weave of [...gcd.weaves, ...gcd.pets]) {
       const src = gcd.entry.weaves.find((w) => w.id === weave.id);
       pushBuff(weave.id, weave.action, src?.buffSeconds ?? null, weave.time + weave.lock);
     }
   }
 
+  for (const b of result.speed.buffs) {
+    const source = gcds.find(g => g.entry.id === b.sourceId);
+    if (!source || source.entry.buffSeconds === 0) continue;
+    buffs.push({
+      sourceId: b.sourceId + "-haste", key: b.en, icon: b.icon, party: false, color: takeColor(b.en),
+      start: round2(b.start), end: round2(Math.min(b.end, b.start + (source.entry.buffSeconds ?? 40))),
+      label: labelOf(source.action) === source.action.en ? b.en : b.cn,
+    });
+  }
   return { gcds, buffs, prepulls: prepullPlans };
 }

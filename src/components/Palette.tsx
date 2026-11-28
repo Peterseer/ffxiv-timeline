@@ -37,6 +37,8 @@ export function Palette({ project, actions, recent, jobsCollapsed, altArmed, onP
 
   useEffect(() => {
     setHover(null);
+    setQuery("");
+    setFilter("all");
   }, [project.jobId]);
 
   const visible = useMemo(() => {
@@ -45,7 +47,9 @@ export function Palette({ project, actions, recent, jobsCollapsed, altArmed, onP
       if (action.level > project.level) return false;
       if (filter !== "all" && action.category !== filter) return false;
       if (!q) return true;
-      return action.cn.toLowerCase().includes(q) || action.en.toLowerCase().includes(q);
+      const terms = [action.cn, action.en, action.family?.cn, action.family?.en];
+      if (action.jobId === "samurai" && action.en.includes("Kaeshi")) terms.push("燕回返", "Tsubame-gaeshi");
+      return terms.some(term => term?.toLowerCase().includes(q));
     });
   }, [actions, query, filter, project.level]);
 
@@ -129,7 +133,7 @@ export function Palette({ project, actions, recent, jobsCollapsed, altArmed, onP
                 <em>
                   {categoryText(action)}
                   {action.level > 1 ? ` · Lv${action.level}` : ""}
-                  {!action.hotbar ? " · 派生" : ""}
+                  {action.family ? " · " + action.family[project.lang] : !action.hotbar && !action.pet ? " · 派生" : ""}
                   {action.buff ? ` · ${action.buff.duration}s` : ""}
                 </em>
               </span>
@@ -189,14 +193,16 @@ function Preview({ action, project }: { action: Action; project: Project }) {
   const text = project.lang === "cn" ? action.descriptionCn : action.descriptionEn;
   let math = "";
   if (isGcd(action)) {
-    const cast = castLength(action, project.spellGcd, false);
-    const span = gcdInterval(action, project.weaponGcd, project.spellGcd);
+    const cast = castLength(action, action.category === "spell" ? project.spellGcd : project.weaponGcd, false, project.level);
+    const span = gcdInterval(action, project.weaponGcd, project.spellGcd, project.level);
     const free = Math.max(0, span - cast);
-    const slots = weaveSlots(free, project.weaveLock);
+    const slots = action.fixedGcd === 0.5 ? 0 : weaveSlots(free, project.weaveLock);
     math =
       cast > 0
         ? `咏唱 ${fmtTime(cast)}s，GCD ${fmtTime(span)}s，咏唱结束后还剩 ${fmtTime(free)}s，最多插入 ${slots} 个能力技。`
-        : `即时战技，GCD ${fmtTime(span)}s，最多插入 ${slots} 个能力技。`;
+        : `即时 GCD，间隔 ${fmtTime(span)}s，最多插入 ${slots} 个能力技。`;
+  } else if (action.pet) {
+    math = "在时间轴上标记召唤兽的行动时刻，不占角色的 GCD 或能力技格位。";
   } else if (action.category === "item") {
     math = `爆发药硬直 ${fmtTime(project.weaveLock)}s，强化药持续 30s。`;
   } else if (castSpeedEffect(action.descriptionCn)) {
@@ -219,6 +225,8 @@ function Preview({ action, project }: { action: Action; project: Project }) {
 }
 
 function categoryText(action: Action) {
+  if (action.pet) return action.pet === "command" ? "召唤兽指令" : "召唤兽技能";
+  if (action.category === "ability" && isGcd(action)) return "能力 · GCD";
   if (action.roleAction) return "职能";
   if (action.category === "weaponskill") return "战技";
   if (action.category === "spell") return "魔法";

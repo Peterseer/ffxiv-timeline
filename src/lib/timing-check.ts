@@ -1,6 +1,7 @@
-import { castLength, gcdInterval, planTimeline, visualTimeScale, weaveSlotCenter, weaveSlots } from "./timing.ts";
+import { castLength, gcdInterval, planTimeline, visualTimeScale, weaveSlotCenter, weaveSlots, weaveDrop, weaveRange } from "./timing.ts";
 import type { Action, GcdEntry } from "../types";
 import { actionMap, actionsForJob } from "./actions";
+import { normalizeProject } from "./storage";
 
 function assert(cond: boolean, message: string) {
   if (!cond) throw new Error(message);
@@ -265,6 +266,67 @@ for (const oath of ["paladin-job-25", "paladin-job-38"]) {
   const oathBuff = pldPlan.buffs.find((buff) => buff.sourceId === "oath");
   assert(oathBuff != null && Math.abs(oathBuff.end - pldPlan.gcds[3].time) < 0.01, "Requiescat line ends after fourth spell");
 }
+function run(job: string, entries: GcdEntry[], level = 100) {
+  return planTimeline(entries, actionMap(job), 2.5, 2.5, lock, a => a.cn, [], level);
+}
+function sequence(...actions: string[]) {
+  return actions.map((id, index) => gcd(String(index), id));
+}
+function placed(id: string, actionId: string, offset?: number) {
+  return { id, actionId, buffSeconds: null, offset };
+}
+
+const nin = actionMap("ninja").get("ninja-job-01")!;
+assert(gcdInterval(nin, 2.5, 2.5, 44) === 2.5, "no ninja haste before level 45");
+assert(gcdInterval(nin, 2.5, 2.5, 45) === 2.12, "Ninja 15% haste truncates at 2.12s");
+const mudras = run("ninja", sequence("ninja-job-09", "ninja-job-11", "ninja-job-15", "ninja-suiton", nin.id));
+assert(mudras.gcds.map(g => g.time).join(",") === "0,0.5,1,1.5,3", "three mudra + fixed 1.5s ninjutsu");
+
+const monk = actionsForJob("monk")[0];
+for (const [level, interval] of [[1, 2.37], [20, 2.25], [40, 2.12], [76, 2]]) {
+  assert(gcdInterval(monk, 2.5, 2.5, level) === interval, "Greased Lightning at level " + level);
+}
+const sam = run("samurai", sequence("samurai-job-01", "samurai-job-05", "samurai-tendo-setsugekka", "samurai-tendo-kaeshi-setsugekka"));
+assert(sam.gcds[1].span === 2.5, "Shifu does not speed its own GCD");
+assert(sam.gcds[2].cast === 1.13 && sam.gcds[2].span === 2.17 && sam.gcds[3].cast === 0, "Fuka speeds Iaijutsu; Kaeshi stays instant");
+const noCombo = run("samurai", sequence("samurai-job-05", "samurai-midare-setsugekka"));
+assert(noCombo.gcds[1].cast === 1.3, "uncomboed Shifu does not grant Fuka");
+const vpr = run("viper", sequence("viper-job-05", "viper-job-01"));
+assert(vpr.gcds[0].span === 2.5 && vpr.gcds[1].span === 2.12, "Swiftscaled starts after its source");
+
+const brd = actionsForJob("bard");
+const shot = brd[0].id;
+const song = brd.find(a => a.en === "Army's Paeon")!.id;
+const ballad = brd.find(a => a.en === "Mage's Ballad")!.id;
+const brdPlan = run("bard", [
+  gcd("0", shot, [{ ...placed("song", song), repertoire: [1, 2, 3, 4] }]),
+  gcd("1", shot), gcd("2", shot), gcd("3", shot, [placed("ballad", ballad)]), gcd("4", shot),
+]);
+assert(brdPlan.gcds[1].span === 2.4 && brdPlan.gcds[3].span === 2.1 && brdPlan.gcds[4].span === 2.2, "Repertoire and four-stack Army's Muse");
+
+const fastBlade = "paladin-job-01";
+const late = run("paladin", [
+  gcd("g", fastBlade, [placed("a", "item-str", 7)]),
+  gcd("next", fastBlade, [placed("b", "item-dex", 0)]),
+]);
+assert(late.gcds[0].weaves[0].time === 2.25 && late.gcds[1].time === 2.5 && !late.gcds[0].weaves[0].clips, "latest legal press keeps GCD timing");
+assert(late.buffs[0].start === 2.95 && late.gcds[1].weaves[0].time === 2.95, "lock and buff timing follow the actual press across GCDs");
+assert(late.gcds[0].weaves[0].slot === 1, "a late single weave leaves the first ghost slot open");
+const castPlan = run("paladin", [gcd("0", "paladin-job-23", [placed("a", "item-str", 0)])]).gcds[0];
+assert(castPlan.weaves[0].time === 1.5 && weaveRange(castPlan).max === 2.25, "manual weave respects cast and cutoff");
+const double = run("paladin", [gcd("g", fastBlade, [placed("a", "item-str", 2), placed("b", "item-dex", 2.2)])]).gcds[0];
+assert(double.weaves[0].time === 1.5 && double.weaves[1].time === 2.2 && !double.clip, "colliding imported offsets fit in order");
+assert(weaveDrop(double, 1.9, lock, "a")?.offset === 1.5, "dragging the first weave respects the second");
+assert(weaveDrop(double, 2.5, lock, "b")?.offset === 2.25 && !weaveDrop(double, 1, lock), "drag cutoff and two-ability cap");
+
+const pet = run("scholar", [gcd("g", "scholar-job-01", [placed("e", "scholar-pet-embrace"), placed("p", "pet-command-place")])]).gcds[0];
+assert(pet.pets.length === 2 && !pet.weaves.length && pet.span === 2.5, "pet actions use the independent track");
+const legacy = normalizeProject({
+  jobId: "ninja",
+  entries: [gcd("g", nin.id, [placed("a", "ninja-job-09")])],
+  prepulls: [{ ...placed("b", "ninja-job-10"), lead: 1.5 }],
+})!;
+assert(legacy.entries.map(e => e.id).join(",") === "b,g,a" && !legacy.prepulls.length, "migrate old mudra and prepull Ninjutsu");
 console.log("timing ok", {
   prepull: plan.gcds[0].time,
   slots: plan.gcds[0].slots,

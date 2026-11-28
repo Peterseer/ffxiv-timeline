@@ -264,6 +264,9 @@ button:focus-visible, input:focus-visible {
 .inspector p { margin: 4px 0 0; color: var(--muted); }
 .inspector .warn { color: var(--danger); }
 .inspector-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; justify-content: flex-end; }
+.weave-adjust { display: flex; align-items: end; gap: 4px; }
+.weave-adjust input { width: 6.5em; }
+.library-bar [role="status"] { font-size: 12px; }
 
 .timeline-card {
   background: #101010;
@@ -406,6 +409,10 @@ button:focus-visible, input:focus-visible {
   flex: none;
   height: 72px;
 }
+.ogcd-hit.pet-hit { top: 151px; }
+.ogcd-hit.is-raised .ogcd-name { min-height: 52px; margin-bottom: 81px; }
+.pet-hit .ogcd-name { min-height: 22px; margin: 0 0 3px; font-size: 15px; }
+.pet-hit .ogcd-icon-slot { height: 40px; }
 .alt-face {
   position: relative;
   display: block;
@@ -483,14 +490,21 @@ button:focus-visible, input:focus-visible {
   position: absolute;
   height: 48px;
   border-bottom: 2px solid currentColor;
+  opacity: 0.85;
+}
+.buff-caption {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: max-content;
+  height: max-content;
+  margin-block: auto;
+  background: #101010;
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 20px;
   font-weight: 400;
   white-space: nowrap;
-  padding-left: 38px;
-  opacity: 0.85;
 }
 .buff-line::before {
   content: "";
@@ -505,13 +519,18 @@ button:focus-visible, input:focus-visible {
   height: 28px;
   border-radius: 3px;
 }
-.buff-line::after {
+.buff-line:not(.continues)::after {
   content: "";
   position: absolute;
   right: 0;
   bottom: 0;
   height: 10px;
   border-right: 2px solid currentColor;
+}
+.buff-arrow {
+  position: absolute;
+  right: -2px;
+  bottom: -9px;
 }
 .empty-hint {
   position: absolute;

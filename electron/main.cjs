@@ -1,8 +1,13 @@
-const { app, BrowserWindow, shell, dialog, ipcMain } = require("electron");
+const { app, BrowserWindow, shell, dialog, ipcMain, protocol } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
-const http = require("http");
 const path = require("path");
+
+const APP_URL = "ff14://timeline/";
+protocol.registerSchemesAsPrivileged([{
+  scheme: "ff14",
+  privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+}]);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -26,35 +31,21 @@ function isInside(root, file) {
 }
 
 function serve(root) {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer((request, response) => {
-      const url = new URL(request.url || "/", "http://127.0.0.1");
-      let pathname = decodeURIComponent(url.pathname);
-      if (pathname.endsWith("/")) pathname += "index.html";
-      const file = path.normalize(path.join(root, pathname));
-      if (!isInside(root, file)) {
-        response.writeHead(403).end();
-        return;
-      }
-      fs.readFile(file, (error, data) => {
-        if (error) {
-          response.writeHead(404).end();
-          return;
-        }
-        const type = MIME[path.extname(file).toLowerCase()] || "application/octet-stream";
-        response.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
-        response.end(data);
-      });
-    });
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      resolve({ server, port: typeof address === "object" && address ? address.port : 0 });
-    });
+  protocol.handle("ff14", async (request) => {
+    if (!request.url.startsWith(APP_URL)) return new Response(null, { status: 403 });
+    try {
+      const pathname = decodeURIComponent(new URL(request.url).pathname);
+      const file = path.join(root, pathname.endsWith("/") ? pathname + "index.html" : pathname);
+      if (!isInside(root, file)) return new Response(null, { status: 403 });
+      const bytes = await fs.promises.readFile(file);
+      return new Response(bytes, { headers: { "Content-Type": MIME[path.extname(file)] || "application/octet-stream" } });
+    } catch {
+      return new Response(null, { status: 404 });
+    }
   });
 }
 
-function createWindow(port) {
+function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -77,7 +68,7 @@ function createWindow(port) {
   });
 
   win.webContents.on("will-navigate", (event, url) => {
-    const local = url.startsWith(`http://127.0.0.1:${port}`);
+    const local = url.startsWith(APP_URL);
     if (!local) {
       event.preventDefault();
       shell.openExternal(url);
@@ -93,9 +84,11 @@ function createWindow(port) {
         const file = path.join(directory, filename);
         await fs.promises.mkdir(directory, { recursive: true });
         await fs.promises.unlink(file).catch(() => {});
-        await win.webContents.executeJavaScript(
-          "Promise.all([...document.images].map(image => image.decode().catch(() => {}))).then(() => document.querySelector(\".stage-tools .primary\").click())"
-        );
+        await win.webContents.executeJavaScript(`(async () => {
+          while (!document.querySelector(".stage-tools .primary")) await new Promise(requestAnimationFrame);
+          await Promise.all([...document.images].map(image => image.decode().catch(() => {})));
+          document.querySelector(".stage-tools .primary").click();
+        })()`);
         await win.webContents.executeJavaScript(
           "new Promise(resolve => requestAnimationFrame(() => { const input = document.querySelector(\".export-dialog input\"); input.focus(); input.select(); resolve(); }))"
         );
@@ -133,7 +126,7 @@ function createWindow(port) {
     });
   }
 
-  win.loadURL(`http://127.0.0.1:${port}/`);
+  win.loadURL(APP_URL);
   return win;
 }
 
@@ -168,6 +161,12 @@ async function choosePngPath(filename) {
 }
 
 const savedPngPaths = new Set();
+
+ipcMain.handle("timeline:legacy-drafts", async event => {
+  if (event.senderFrame !== event.sender.mainFrame || !event.senderFrame.url.startsWith(APP_URL)) return [];
+  const { legacyTimelines } = require("./legacy-timelines.cjs");
+  return legacyTimelines(app.getPath("sessionData"), app.getPath("temp"));
+});
 
 ipcMain.handle("timeline:save-png", async (event, filename, bytes) => {
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -219,7 +218,6 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  let server;
   app.on("second-instance", () => {
     const [win] = BrowserWindow.getAllWindows();
     if (!win) return;
@@ -233,13 +231,11 @@ if (!gotLock) {
       app.exit(1);
       return;
     }
-    const started = await serve(root);
-    server = started.server;
-    createWindow(started.port);
+    serve(root);
+    createWindow();
   });
 
   app.on("window-all-closed", () => {
-    server?.close();
     app.quit();
   });
 }

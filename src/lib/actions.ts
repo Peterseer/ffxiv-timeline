@@ -1,4 +1,5 @@
 import raw from "../data/actions.json";
+import derived from "../data/derived-actions.json";
 import { detectBuff } from "./buffs";
 
 import type { Action, JobInfo, Lang } from "../types";
@@ -16,6 +17,8 @@ type RawAction = {
   descriptionEn: string;
   roleAction: boolean;
   hotbar: boolean;
+  fixedGcd?: number;
+  pet?: Action["pet"];
 };
 
 type RawFile = {
@@ -24,6 +27,19 @@ type RawFile = {
 };
 
 const data = raw as RawFile;
+const special = derived as Record<string, RawAction[]>;
+const families: Record<string, { cn: string; en: string }> = {
+  ninja: { cn: "忍术", en: "Ninjutsu" },
+  samurai: { cn: "居合术", en: "Iaijutsu" },
+  dancer: { cn: "舞步", en: "Dance Steps" },
+};
+const fixedIntervals: Record<string, number> = {
+  Ten: 0.5, Chi: 0.5, Jin: 0.5, Ninjutsu: 1.5,
+  "Standard Step": 1.5, "Technical Step": 1.5,
+  "Standard Finish": 1.5, "Technical Finish": 1.5,
+  "Heat Blast": 1.5, "Blazing Shot": 1.5, "Auto Crossbow": 1.5,
+  "Void Reaping": 1.5, "Cross Reaping": 1.5, "Grim Reaping": 1.5,
+};
 
 export const jobs: JobInfo[] = data.jobs;
 
@@ -107,9 +123,15 @@ const cache = new Map<string, Action[]>();
 export function actionsForJob(jobId: string): Action[] {
   const hit = cache.get(jobId);
   if (hit) return hit;
-  const list = (data.actions[jobId] ?? []).map((action): Action => ({
+  const base = data.actions[jobId] ?? [];
+  const extra = (special[jobId] ?? []).map(action => ({ ...action, family: families[jobId] }));
+  const ordered = [...base.filter(a => !a.roleAction), ...extra, ...base.filter(a => a.roleAction)];
+  const list = ordered.map((action): Action => ({
     ...action,
     jobId,
+    // The Monk guide prints GCDs with level 76 Greased Lightning already applied (2s / 4s).
+    recast: jobId === "monk" && action.category === "weaponskill" ? action.recast / 0.8 : action.recast,
+    fixedGcd: action.fixedGcd ?? fixedIntervals[action.en],
     animationLock: 0,
     buff: detectBuff(action.cn, action.en, action.descriptionCn),
   }));

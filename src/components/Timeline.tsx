@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent, MouseEvent as ReactMouseEvent, RefObject } from "react";
 import { jobById, displayName } from "../lib/actions";
 import { dragKind, readActionDrag } from "../lib/drag";
-import { fmtTime, isGcd, round2, visualTimeScale } from "../lib/timing";
+import { fmtTime, isGcd, round2, visualTimeScale, weaveDrop, weaveSlotCenter, WEAVE_MARGIN } from "../lib/timing";
 import type { BuffPlan, GcdPlan, PrepullPlan } from "../lib/timing";
 import type { Action, InsertTarget, Lang, Project, Selection, SlotRef } from "../types";
 
@@ -27,6 +27,7 @@ type Props = {
 const PAD = 48;
 const ICON = 90;
 const BUFF_TOP = 510;
+const BUFF_ARROW_TAIL = 24;
 
 export function Timeline({
   project,
@@ -48,6 +49,7 @@ export function Timeline({
   const job = jobById(project.jobId);
   const lang = project.lang;
   const drag = useRef<SlotRef | null>(null);
+  const sourceAction = useRef<Action | null>(null);
   const pan = useRef<{ x: number; left: number; scroller: HTMLElement } | null>(null);
   const lastPositions = useRef(new Map<string, number>());
   const [preview, setPreview] = useState<{ target: InsertTarget | null; x: number; y: number; label: string } | null>(null);
@@ -115,17 +117,20 @@ export function Timeline({
         .map((plan) => ({ time: plan.time, footprint: Math.max(plan.span, plan.windowEnd - plan.time) })),
       ...prepulls.map((item) => ({ time: item.time, footprint: project.weaponGcd })),
     ]);
-    const times = [
-      ...plans.flatMap((plan) => [plan.time, plan.windowEnd, ...plan.weaves.map((weave) => weave.time + weave.lock)]),
+    const actionTimes = [
+      ...plans.flatMap((plan) => [
+        plan.time, plan.windowEnd,
+        ...plan.weaves.map((weave) => weave.time + weave.lock),
+        ...plan.pets.map((pet) => pet.time),
+      ]),
       ...prepulls.flatMap((item) => [item.time, item.time + item.lock]),
     ];
-    const displayed = times.map(scale);
-    const buffEnds = buffs.map((buff) => scale(buff.end));
-    const minT = Math.min(0, ...displayed, 0) - 0.35;
-    const maxT = Math.max(6, ...displayed, ...buffEnds, 0) + 1.1;
+    const firstTime = actionTimes.reduce((first, time) => Math.min(first, time), 0);
+    const actionEnd = round2(actionTimes.reduce((last, time) => Math.max(last, time), actionTimes[0] ?? 0));
+    const minT = scale(firstTime) - 0.35;
     const x = (time: number) => PAD + (scale(time) - minT) * pxPerSec;
-    const rows = packBuffs(buffs);
-    return { minT, maxT, x, rows, width: PAD * 2 + (maxT - minT) * pxPerSec };
+    const width = Math.max(720, Math.ceil(x(Math.max(0, actionEnd)) + ICON / 2 + PAD));
+    return { x, actionEnd, width, rows: packBuffs(buffs) };
   }, [plans, prepulls, buffs, pxPerSec, project.weaponGcd]);
 
   const draggingAbility = (!!dragAction && !isGcd(dragAction)) || internalKind === "ability";
@@ -153,35 +158,44 @@ export function Timeline({
       return { target: { kind: "gcd-place", beforeId, prepull } as InsertTarget, x: marker, y: 350, label: prepull ? "插入开怪前 GCD" : "插入此处 GCD" };
     }
     if (y < 115 || y > 330) return { target: null, x, y: 267, label: "请拖到能力技空位" };
-    if (x < pullX - 18) {
+    const source = sourceAction.current ?? dragAction;
+    const parent = plans.find(plan => {
+      const left = layout.x(plan.time);
+      const right = layout.x(plan.weaveEnd);
+      return x >= left && x < right;
+    });
+    if (x < pullX - 18 && !parent) {
       const lead = Math.max(0, Math.min(30, (pullX - x) / pxPerSec));
       return { target: { kind: "prepull-ability", lead } as InsertTarget, x, y: 267, label: "开怪前能力技" };
     }
-    const post = plans.filter((plan) => !plan.entry.prepull);
-    if (!post.length) return { target: null, x, y: 267, label: "请先放置 GCD" };
-    let parent = post[0];
-    for (let index = 1; index < post.length; index++) {
-      if (x >= layout.x(post[index].time) - ICON * 0.5) parent = post[index];
-      else break;
+    if (!parent) return { target: null, x, y: 267, label: plans.length ? "超出能力技窗口" : "请先放置 GCD" };
+    if (source?.pet) {
+      const width = layout.x(parent.weaveEnd) - layout.x(parent.time);
+      const offset = round2(Math.max(0, Math.min(parent.weaveEnd - parent.time - WEAVE_MARGIN,
+        (x - layout.x(parent.time)) / width * (parent.weaveEnd - parent.time))));
+      return { target: { kind: "weave", parentId: parent.entry.id, beforeWeaveId: null, slot: 0, offset } as InsertTarget,
+        x: layout.x(parent.time + offset), y: 190, label: "召唤兽 · " + fmtTime(parent.time + offset) + "s" };
     }
-    const sameParent = drag.current?.kind === "weave" && drag.current.parentId === parent.entry.id;
-    if (parent.slots === 0 || (parent.weaves.length >= parent.slots && !sameParent))
-      return { target: null, x, y: 267, label: "这个间隔的能力技位置已满" };
+    if (!parent.slots) return { target: null, x, y: 267, label: "这个间隔没有能力技空位" };
     const cells = abilityCells(parent, plans[plans.indexOf(parent) + 1], layout.x);
-    if (cells.slotWidth < 1 || x > cells.right + ICON * 0.2 || x < cells.left - ICON * 0.2)
+    const lock = source?.animationLock || project.weaveLock;
+    const axis = weaveAxis(parent, cells, lock);
+    const latest = parent.weaveEnd - WEAVE_MARGIN;
+    if (cells.slotWidth < 1 || x < layout.x(parent.windowStart) ||
+        x > Math.max(layout.x(latest), axis.toX(latest - parent.time)) + 0.5)
       return { target: null, x, y: 267, label: "超出能力技窗口" };
-    const slot = Math.max(0, Math.min(parent.slots - 1,
-      Math.floor((x - cells.left) / cells.slotWidth)));
-    const otherWeaves = sameParent ? parent.weaves.filter((weave) => weave.id !== drag.current?.id) : parent.weaves;
-    const before = slot === 0 ? otherWeaves[0] : undefined;
-    const slotX = cells.left + (slot + 0.5) * cells.slotWidth;
-    const target: InsertTarget = { kind: "weave", parentId: parent.entry.id, beforeWeaveId: before?.id ?? null, slot };
-    return { target, x: slotX, y: 267, label: before ? "插入到能力技前" : "插入能力技空位" };
+    const place = weaveDrop(parent, axis.toOffset(x), lock, drag.current?.id);
+    if (!place) return { target: null, x, y: 267, label: "这个间隔没有足够的空位" };
+    const marker = axis.toX(place.offset);
+    const slot = Math.max(0, Math.min(parent.slots - 1, Math.floor((marker - cells.left) / cells.slotWidth)));
+    const target: InsertTarget = { kind: "weave", parentId: parent.entry.id, slot, ...place };
+    return { target, x: marker, y: 267, label: "插入 · " + fmtTime(parent.time + place.offset) + "s" };
 
   }
 
   function clearDrag() {
     drag.current = null;
+    sourceAction.current = null;
     setInternalKind(null);
     setPreview(null);
   }
@@ -279,7 +293,7 @@ export function Timeline({
               <button
                 type="button"
                 draggable
-                onDragStart={(event) => { drag.current = slot; setInternalKind("ability"); event.dataTransfer.effectAllowed = "move"; }}
+                onDragStart={(event) => { drag.current = slot; sourceAction.current = item.action; setInternalKind("ability"); event.dataTransfer.effectAllowed = "move"; }}
                 onDragEnd={clearDrag}
                 className={`ogcd-hit${selected ? " is-sel" : ""}${armed ? " is-alt" : ""}`}
                 style={{ left }}
@@ -301,6 +315,9 @@ export function Timeline({
 
         {plans.map((plan, planIndex) => {
           const cells = abilityCells(plan, plans[planIndex + 1], layout.x);
+          const weaveXs = plan.weaves.map(w => w.clips ? layout.x(w.time) :
+            weaveAxis(plan, cells, w.lock).toX(round2(w.time - plan.time)));
+          const iconSize = Math.min(72, Math.max(16, cells.slotWidth - 12));
           const selected = selection?.kind === "gcd" && selection.id === plan.entry.id;
           const armed = altTarget?.kind === "gcd" && altTarget.id === plan.entry.id;
           const name = joinNames(plan.faces, lang);
@@ -326,11 +343,14 @@ export function Timeline({
                   onSelect(slot);
                   onContext({ x: event.clientX, y: event.clientY }, slot);
                 }}
-                onDragStart={(event) => { drag.current = slot; setInternalKind("gcd"); event.dataTransfer.effectAllowed = "move"; }}
+                onDragStart={(event) => { drag.current = slot; sourceAction.current = plan.action; setInternalKind("gcd"); event.dataTransfer.effectAllowed = "move"; }}
                 onDragEnd={clearDrag}
 
               >
-                <SkillFace actions={plan.faces} size={ICON} rings={rings.map((buff) => buff.color)} alt={name} />
+                <SkillFace actions={plan.faces} size={Math.min(ICON,
+                  planIndex > 0 ? Math.max(30, layout.x(plan.time) - layout.x(plans[planIndex - 1].time) - 6) : ICON,
+                  plans[planIndex + 1] ? Math.max(30, layout.x(plans[planIndex + 1].time) - layout.x(plan.time) - 6) : ICON
+                )} rings={rings.map((buff) => buff.color)} alt={name} />
                 <span className="gcd-name">{name}</span>
                 {plan.index > 0 && <span className="gcd-index">{plan.index}</span>}
               </button>
@@ -348,18 +368,15 @@ export function Timeline({
 
                 />
               ))}
-              {plan.weaves.map((weave, weaveIndex) => {
+              {[...plan.weaves, ...plan.pets].map((weave, index) => {
                 const weaveName = joinNames(weave.faces, lang);
                 const weaveSel = selection?.kind === "weave" && selection.id === weave.id;
                 const weaveArmed = altTarget?.kind === "weave" && altTarget.id === weave.id;
                 const weaveSlot: SlotRef = { kind: "weave", id: weave.id, parentId: plan.entry.id };
-                const savedSlot = plan.entry.weaves.find((item) => item.id === weave.id)?.slot ?? 0;
-                const slot = plan.weaves.length >= 2 ? weaveIndex : Math.max(0, Math.floor(savedSlot));
-                const displayX = slot < plan.slots
-                  ? cells.left + cells.slotWidth * (slot + 0.5)
-                  : layout.x(weave.time + weave.lock / 2);
-                const iconSize = Math.min(72, Math.max(16, cells.slotWidth - 12));
-                const labelWidth = Math.min(170, Math.max(24, cells.slotWidth - 8));
+                const pet = !!weave.action.pet;
+                const displayX = pet ? layout.x(weave.time) : weaveXs[index];
+                const raised = !pet && index === 1 && displayX - weaveXs[0] < iconSize + 8;
+                const labelWidth = pet ? 90 : Math.min(170, Math.max(24, cells.slotWidth - 8));
                 return (
                   <button
                     type="button"
@@ -367,7 +384,8 @@ export function Timeline({
                     key={weave.id}
                     data-weave-id={weave.id}
                     data-slot-id={weave.id}
-                    className={`ogcd-hit${weaveSel ? " is-sel" : ""}${weaveArmed ? " is-alt" : ""}${weave.clips ? " is-clip" : ""}`}
+                    className={`ogcd-hit${pet ? " pet-hit" : ""}${raised ? " is-raised" : ""}${weaveSel ? " is-sel" : ""}${weaveArmed ? " is-alt" : ""}${weave.clips ? " is-clip" : ""}`}
+                    title={weaveName + " · " + fmtTime(weave.time) + "s"}
                     style={{ left: displayX, width: labelWidth, minWidth: 0 }}
                     onClick={() => onSelect(weaveSlot)}
                     onContextMenu={(event) => {
@@ -375,12 +393,12 @@ export function Timeline({
                       onSelect(weaveSlot);
                       onContext({ x: event.clientX, y: event.clientY }, weaveSlot);
                     }}
-                    onDragStart={(event) => { drag.current = weaveSlot; setInternalKind("ability"); event.dataTransfer.effectAllowed = "move"; }}
+                    onDragStart={(event) => { drag.current = weaveSlot; sourceAction.current = weave.action; setInternalKind("ability"); event.dataTransfer.effectAllowed = "move"; }}
                     onDragEnd={clearDrag}
 
                   >
                     <span className="ogcd-name">{weaveName}</span>
-                    <span className="ogcd-icon-slot"><SkillFace actions={weave.faces} size={iconSize} alt={weaveName} /></span>
+                    <span className="ogcd-icon-slot"><SkillFace actions={weave.faces} size={pet ? 40 : iconSize} alt={weaveName} /></span>
                   </button>
                 );
               })}
@@ -389,25 +407,35 @@ export function Timeline({
         })}
 
         {layout.rows.map((row, rowIndex) =>
-          row.map((buff) => (
-            <div
-              key={buff.sourceId}
-              className="buff-line"
-              style={{
-                left: layout.x(buff.start),
-                width: Math.max(0, layout.x(buff.end) - layout.x(buff.start)),
-                top: BUFF_TOP + rowIndex * 68,
-                color: buff.color,
-                borderColor: buff.color,
-              }}
-            >
-              <img src={`/${buff.icon}`} alt="" />
-              <span>
-                {buff.label}
-                {buff.party ? (lang === "cn" ? " · 团辅" : " · party") : ""}
-              </span>
-            </div>
-          )),
+          row.map((buff) => {
+            const continues = buff.end > layout.actionEnd;
+            const left = layout.x(buff.start);
+            const right = continues ? layout.x(layout.actionEnd) + BUFF_ARROW_TAIL : layout.x(buff.end);
+            const remaining = fmtTime(buff.end - layout.actionEnd);
+            const title = continues
+              ? (lang === "cn" ? `${buff.label} · 轴末剩余 ${remaining} 秒` : `${buff.label} · ${remaining}s remaining at timeline end`)
+              : buff.label;
+            return (
+              <div
+                key={buff.sourceId}
+                className={continues ? "buff-line continues" : "buff-line"}
+                title={title}
+                style={{ left, width: right - left, top: BUFF_TOP + rowIndex * 68, color: buff.color }}
+              >
+                <span className="buff-caption" style={{
+                  transform: `translateX(clamp(${PAD - left}px, calc(${layout.width - PAD - left}px - 100%), 38px))`,
+                }}>
+                  <img src={`/${buff.icon}`} alt="" />
+                  <span>{buff.label}{buff.party ? (lang === "cn" ? " · 团辅" : " · party") : ""}</span>
+                </span>
+                {continues && (
+                  <svg className="buff-arrow" width="14" height="16" viewBox="0 0 14 16" aria-hidden="true">
+                    <path d="M2 2L12 8L2 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                )}
+              </div>
+            );
+          }),
         )}
 
         {plans.length === 0 && prepulls.length === 0 && <div className="empty-hint">从左侧点一个战技、魔法或开怪前能力技，开始排这条时间轴</div>}
@@ -484,11 +512,35 @@ function intervalBar(plan: GcdPlan, next: GcdPlan | undefined, x: (time: number)
 
 function abilityCells(plan: GcdPlan, next: GcdPlan | undefined, x: (time: number) => number) {
   const left = Math.max(x(plan.windowStart), x(plan.time) + ICON / 2 + 8);
-  const naturalEnd = x(plan.windowEnd - plan.clip);
+  const naturalEnd = x(plan.weaveEnd);
   const right = Math.max(left, Math.min(naturalEnd, next ? x(next.time) - ICON / 2 - 8 : naturalEnd));
   return { left, right, slotWidth: plan.slots > 0 ? (right - left) / plan.slots : 0 };
 }
 
+// The graph reserves space for GCD icons. These shared anchors keep default
+// presses centred, and make screen positions and edited seconds exact inverses.
+function weaveAxis(plan: GcdPlan, cells: ReturnType<typeof abilityCells>, lock: number) {
+  const min = round2(plan.windowStart - plan.time);
+  const max = Math.max(min, round2(plan.weaveEnd - plan.time - WEAVE_MARGIN));
+  const inset = Math.min(36, cells.slotWidth * 0.30);
+  const points = [{ time: min, x: cells.left + inset }];
+  for (let slot = 0; slot < plan.slots; slot++) {
+    const time = Math.max(min, Math.min(max, round2(weaveSlotCenter(plan.windowStart, plan.weaveEnd, plan.slots, slot) - lock / 2 - plan.time)));
+    const x = cells.left + cells.slotWidth * (slot + 0.5);
+    if (time === points.at(-1)!.time) points.at(-1)!.x = x;
+    else points.push({ time, x });
+  }
+  if (max > points.at(-1)!.time) points.push({ time: max, x: cells.right - inset });
+  function interpolate(value: number, from: "x" | "time", to: "x" | "time") {
+    if (value <= points[0][from]) return points[0][to];
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if (value <= b[from]) return a[to] + (value - a[from]) / (b[from] - a[from]) * (b[to] - a[to]);
+    }
+    return points.at(-1)![to];
+  }
+  return { toOffset: (x: number) => interpolate(x, "x", "time"), toX: (t: number) => interpolate(t, "time", "x") };
+}
 function packBuffs(buffs: BuffPlan[]) {
   const rows: BuffPlan[][] = [];
   const sorted = [...buffs].sort((a, b) => a.start - b.start);
@@ -503,10 +555,7 @@ function packBuffs(buffs: BuffPlan[]) {
 function ghostSlots(plan: GcdPlan, cells: ReturnType<typeof abilityCells>) {
   const centers: number[] = [];
   for (let slot = 0; slot < plan.slots; slot++) {
-    const occupied = plan.weaves.some((weave, index) => {
-      const saved = plan.entry.weaves.find((item) => item.id === weave.id)?.slot ?? 0;
-      return (plan.weaves.length >= 2 ? index : Math.max(0, Math.floor(saved))) === slot;
-    });
+    const occupied = plan.weaves.some(weave => weave.slot === slot);
     if (!occupied) centers.push(cells.left + cells.slotWidth * (slot + 0.5));
   }
   return centers;

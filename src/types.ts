@@ -35,6 +35,10 @@ export type Action = {
   hotbar: boolean;
   jobId: string;
   animationLock: number;
+  /** 固定的公共复唱（印、忍术、舞步），独立于充能时间和攻速。 */
+  fixedGcd?: number;
+  pet?: "action" | "command";
+  family?: { cn: string; en: string };
   buff: BuffInfo | null;
 };
 
@@ -43,6 +47,10 @@ export type WeaveEntry = {
   actionId: string;
   /** 从当前 GCD 的能力技窗口起算的格位；留空沿用顺序紧排。 */
   slot?: number;
+  /** 按下时刻，相对于所属 GCD 起点。省略时自动居中。 */
+  offset?: number;
+  /** 军神的赞美歌生效后，手动指定的诗心触发秒数。 */
+  repertoire?: number[];
   /** 同一个格子里的其他选项，显示时用斜线隔开 */
   alts?: string[];
   /** null 跟随技能自动判断；0 不画持续条；正数为手动秒数 */
@@ -54,6 +62,7 @@ export type PrepullAbility = {
   id: string;
   actionId: string;
   lead: number;
+  repertoire?: number[];
   alts?: string[];
   buffSeconds: number | null;
 };
@@ -98,5 +107,5 @@ export type SlotRef = Exclude<Selection, null>;
 /** 从技能列表拖进时间轴时的落点。 */
 export type InsertTarget =
   | { kind: "gcd-place"; beforeId: string | null; prepull: boolean }
-  | { kind: "weave"; parentId: string; beforeWeaveId: string | null; slot: number }
+  | { kind: "weave"; parentId: string; beforeWeaveId: string | null; slot: number; offset?: number }
   | { kind: "prepull-ability"; lead: number };

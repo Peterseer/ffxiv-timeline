@@ -7,45 +7,47 @@ import { actionMap, actionsForJob, buffLabel, displayName, jobById } from "./lib
 import {
   downloadJson,
   libraryFile,
-  loadLibrary,
-  loadProject,
+  loadWorkspace,
   loadRecent,
   mergeLibrary,
   normalizeProject,
   rememberRecent,
-  removeTimeline,
-  saveProject,
+  saveWorkspace,
   timelineFile,
-  upsertTimeline,
+  withActive,
 } from "./lib/storage";
 import { paladinOpener } from "./lib/sample";
-import { fmtTime, isGcd, planTimeline, round2 } from "./lib/timing";
-import type { PrepullPlan } from "./lib/timing";
+import { fmtTime, isGcd, planTimeline, round2, weaveRange, WEAVE_MARGIN } from "./lib/timing";
+import { passiveHaste, repertoireGains } from "./lib/haste";
+import type { GcdPlan, PrepullPlan, WeavePlan } from "./lib/timing";
 import type { Action, GcdEntry, InsertTarget, PrepullAbility, Project, Selection, SlotRef, WeaveEntry } from "./types";
 
 type HistorySnap = { entries: GcdEntry[]; prepulls: PrepullAbility[] };
 
 const GCD_PRESETS = [2.5, 2.45, 2.4, 2.14];
 
-function blankProject(): Project {
+function blankProject(jobId = "paladin", lang: Project["lang"] = "cn"): Project {
+  const job = jobById(jobId);
   return {
     id: crypto.randomUUID(),
-    title: "标准开场",
-    jobId: "paladin",
+    title: lang === "cn" ? job.cn + "标准开场" : job.en + " Standard Opener",
+    jobId,
     level: 100,
     patch: "金曦之遗辉 7.5",
     weaponGcd: 2.5,
     spellGcd: 2.5,
     linkSpellGcd: true,
     weaveLock: 0.7,
-    lang: "cn",
+    lang,
     entries: [],
     prepulls: [],
   };
 }
 
-export function App() {
-  const [project, setProject] = useState<Project>(() => loadProject() ?? { ...blankProject(), entries: safeOpener() });
+export function App({ migrationFailed = false }: { migrationFailed?: boolean }) {
+  const [library, setLibrary] = useState(() => loadWorkspace(() => ({ ...blankProject(), entries: safeOpener() })));
+  const project = library[0];
+  const [saveFailed, setSaveFailed] = useState(false);
   const [selection, setSelection] = useState<Selection>(null);
   const pxPerSec = 118;
   const [viewZoom, setViewZoom] = useState(1);
@@ -56,7 +58,6 @@ export function App() {
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [exportName, setExportName] = useState("");
   const [lastExportPath, setLastExportPath] = useState<string | null>(null);
-  const [library, setLibrary] = useState<Project[]>(() => loadLibrary());
   const [recent, setRecent] = useState<string[]>(() => loadRecent(project.jobId));
   const [jobsCollapsed, setJobsCollapsed] = useState(() => project.entries.length > 0 || project.prepulls.length > 0);
   const [altTarget, setAltTarget] = useState<Selection>(null);
@@ -83,8 +84,9 @@ export function App() {
         project.weaveLock,
         (action) => buffLabel(action, project.lang),
         project.prepulls,
+        project.level,
       ),
-    [project.entries, project.prepulls, byId, project.weaponGcd, spellGcd, project.weaveLock, project.lang],
+    [project.entries, project.prepulls, byId, project.weaponGcd, spellGcd, project.weaveLock, project.lang, project.level],
   );
 
   useLayoutEffect(() => {
@@ -112,9 +114,14 @@ export function App() {
     scroller.scrollTop = (scroller.scrollTop + scroller.clientHeight / 2 - padding) * ratio + padding - scroller.clientHeight / 2;
   }, [viewZoom]);
 
-  useEffect(() => {
-    saveProject(project);
-  }, [project]);
+  useLayoutEffect(() => {
+    try {
+      saveWorkspace(library);
+      setSaveFailed(false);
+    } catch {
+      setSaveFailed(true);
+    }
+  }, [library]);
 
   useEffect(() => {
     setRecent(loadRecent(project.jobId));
@@ -151,6 +158,10 @@ export function App() {
     setToast(text);
     window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(""), 2400);
+  }
+
+  function setProject(next: Project) {
+    setLibrary(previous => withActive(previous, next));
   }
 
   function commit(entries: GcdEntry[], prepulls: PrepullAbility[] = project.prepulls) {
@@ -217,11 +228,11 @@ export function App() {
     }
 
     if (prepullArm) {
-      const lock = action.animationLock || project.weaveLock;
+      const lock = action.pet ? 0 : action.animationLock || project.weaveLock;
       const entry: PrepullAbility = {
         id: crypto.randomUUID(),
         actionId: action.id,
-        lead: defaultPrepullLead(project.prepulls, lock, byId, project.weaveLock),
+        lead: action.pet ? 0 : defaultPrepullLead(project.prepulls, lock, byId, project.weaveLock),
         buffSeconds: null,
         alts: [],
       };
@@ -236,14 +247,14 @@ export function App() {
       return;
     }
     const parentPlan = plan.gcds.find((item) => item.entry.id === parentId);
-    if (!parentPlan || parentPlan.weaves.length >= parentPlan.slots) {
+    if (!parentPlan || (!action.pet && parentPlan.weaves.length >= parentPlan.slots)) {
       notify("这个 GCD 间隔最多只能插入 " + (parentPlan?.slots ?? 0) + " 个能力技。");
       return;
     }
     const weave: WeaveEntry = { id: crypto.randomUUID(), actionId: action.id, buffSeconds: null, alts: [] };
-    const entries = project.entries.map((entry) =>
-      entry.id === parentId ? { ...entry, weaves: [...entry.weaves, weave] } : entry,
-    );
+    const other = parentPlan.weaves[0];
+    const placeBefore = !action.pet && other && (other.slot === 1 || other.time > (parentPlan.windowStart + parentPlan.weaveEnd) / 2);
+    const entries = insertWeave(project.entries, parentId, weave, placeBefore ? other.id : null);
     commit(entries);
     setSelection({ kind: "weave", id: weave.id, parentId });
     const parent = plan.gcds.find((item) => item.entry.id === parentId);
@@ -253,7 +264,7 @@ export function App() {
   function warnWeaveOverflow(parent: ReturnType<typeof planTimeline>["gcds"][number], entries: GcdEntry[]) {
     const updated = planTimeline(
       entries, byId, project.weaponGcd, spellGcd, project.weaveLock,
-      (action) => buffLabel(action, project.lang), project.prepulls,
+      (action) => buffLabel(action, project.lang), project.prepulls, project.level,
     ).gcds.find((item) => item.entry.id === parent.entry.id);
     if (!updated || updated.clip <= parent.clip + 0.02) return;
     const free = parent.windowEnd - parent.clip - parent.windowStart;
@@ -283,18 +294,12 @@ export function App() {
       return;
     }
     const parentPlan = plan.gcds.find((item) => item.entry.id === target.parentId);
-    if (!parentPlan || parentPlan.weaves.length >= parentPlan.slots || target.slot >= parentPlan.slots) {
+    if (!parentPlan || (!action.pet && (parentPlan.weaves.length >= parentPlan.slots || target.slot >= parentPlan.slots))) {
       notify("这个 GCD 间隔最多只能插入 " + (parentPlan?.slots ?? 0) + " 个能力技。");
       return;
     }
-    const weave: WeaveEntry = { id: crypto.randomUUID(), actionId: action.id, slot: target.slot, buffSeconds: null, alts: [] };
-    const entries = project.entries.map((entry) => {
-      if (entry.id !== target.parentId) return entry;
-      const weaves = entry.weaves.slice();
-      const at = target.beforeWeaveId ? weaves.findIndex((item) => item.id === target.beforeWeaveId) : weaves.length;
-      weaves.splice(at < 0 ? weaves.length : at, 0, weave);
-      return { ...entry, weaves };
-    });
+    const weave: WeaveEntry = { id: crypto.randomUUID(), actionId: action.id, slot: target.slot, offset: target.offset, buffSeconds: null, alts: [] };
+    const entries = insertWeave(project.entries, target.parentId, weave, target.beforeWeaveId);
     commit(entries);
     setSelection({ kind: "weave", id: weave.id, parentId: target.parentId });
     const parent = plan.gcds.find((item) => item.entry.id === target.parentId);
@@ -360,15 +365,13 @@ export function App() {
       project.entries.map((entry) => {
         if (entry.id !== selection.parentId) return entry;
         const index = entry.weaves.findIndex((weave) => weave.id === selection.id);
-        const next = index + dir;
-        if (index < 0 || next < 0 || next >= entry.weaves.length) return entry;
+        let next = index + dir;
+        while (entry.weaves[next] && byId.get(entry.weaves[next].actionId)?.pet) next += dir;
+        if (index < 0 || !entry.weaves[next]) return entry;
         const weaves = entry.weaves.slice();
-        const [item] = weaves.splice(index, 1);
-        const neighborIndex = next < index ? next : next - 1;
-        const neighbor = weaves[neighborIndex];
-        const neighborSlot = neighbor?.slot;
-        if (neighbor) weaves[neighborIndex] = { ...neighbor, slot: item.slot };
-        weaves.splice(next, 0, { ...item, slot: neighborSlot });
+        const item = weaves[index], neighbor = weaves[next];
+        weaves[index] = { ...neighbor, slot: item.slot, offset: item.offset };
+        weaves[next] = { ...item, slot: neighbor.slot, offset: neighbor.offset };
         return { ...entry, weaves };
       }),
     );
@@ -476,7 +479,11 @@ export function App() {
     if (target.kind === "weave") {
       const parentPlan = plan.gcds.find((item) => item.entry.id === target.parentId);
       const withinSameGcd = from.kind === "weave" && from.parentId === target.parentId;
-      if (!parentPlan || target.slot >= parentPlan.slots || (!withinSameGcd && parentPlan.weaves.length >= parentPlan.slots)) {
+      const source = from.kind === "prepull" ? project.prepulls.find(w => w.id === from.id)
+        : project.entries.find(e => e.id === from.parentId)?.weaves.find(w => w.id === from.id);
+      if (!source) return;
+      if (!parentPlan || (!byId.get(source.actionId)?.pet &&
+        (target.slot >= parentPlan.slots || (!withinSameGcd && parentPlan.weaves.length >= parentPlan.slots)))) {
         notify("这个 GCD 间隔最多只能插入 " + (parentPlan?.slots ?? 0) + " 个能力技。");
         return;
       }
@@ -489,14 +496,8 @@ export function App() {
         commit(project.entries, [...prepulls, { ...moving, lead: clamp(round2(target.lead), 0, 30) }]);
         return;
       }
-      const weave: WeaveEntry = { id: moving.id, actionId: moving.actionId, slot: target.slot, alts: moving.alts, buffSeconds: moving.buffSeconds };
-      const entries = project.entries.map((entry) => {
-        if (entry.id !== target.parentId) return entry;
-        const weaves = entry.weaves.slice();
-        const at = target.beforeWeaveId ? weaves.findIndex((item) => item.id === target.beforeWeaveId) : weaves.length;
-        weaves.splice(at < 0 ? weaves.length : at, 0, weave);
-        return { ...entry, weaves };
-      });
+      const weave: WeaveEntry = { id: moving.id, actionId: moving.actionId, slot: target.slot, offset: target.offset, alts: moving.alts, buffSeconds: moving.buffSeconds, repertoire: moving.repertoire };
+      const entries = insertWeave(project.entries, target.parentId, weave, target.beforeWeaveId);
       commit(entries, prepulls);
       setSelection({ kind: "weave", id: weave.id, parentId: target.parentId });
       return;
@@ -514,63 +515,43 @@ export function App() {
       setSelection({ kind: "prepull", id: prepull.id });
       return;
     }
-    const weave = { ...moving, slot: target.slot };
-    const updated = entries.map((entry) => {
-      if (entry.id !== target.parentId) return entry;
-      const weaves = entry.weaves.slice();
-      const at = target.beforeWeaveId ? weaves.findIndex((item) => item.id === target.beforeWeaveId) : weaves.length;
-      weaves.splice(at < 0 ? weaves.length : at, 0, weave);
-      return { ...entry, weaves };
-    });
+    const weave = { ...moving, slot: target.slot, offset: target.offset };
+    const updated = insertWeave(entries, target.parentId, weave, target.beforeWeaveId);
     if (JSON.stringify(updated) !== JSON.stringify(project.entries)) commit(updated);
     setSelection({ kind: "weave", id: weave.id, parentId: target.parentId });
   }
 
   function loadSample() {
-    setJobsCollapsed(true);
-    setProject({
-      ...project,
-      jobId: "paladin",
-      level: 100,
-      title: project.lang === "cn" ? "标准开场" : "Standard Opener",
-      patch: "金曦之遗辉 7.5",
-      weaponGcd: 2.5,
-      spellGcd: 2.5,
-      linkSpellGcd: true,
-      entries: paladinOpener(),
-      prepulls: [],
-    });
-    setSelection(null);
+    remember({ ...blankProject("paladin", project.lang), entries: paladinOpener() });
     notify("已载入骑士标准开场。");
   }
 
   function changeJob(jobId: string) {
     if (jobId === project.jobId) return;
-    setJobsCollapsed(true);
-    history.current.push({ entries: project.entries, prepulls: project.prepulls });
-    setProject({ ...project, jobId, entries: [], prepulls: [] });
-    setSelection(null);
-    notify(`已换成${jobById(jobId).cn}，时间轴已清空。`);
+    remember(library.find(item => item.jobId === jobId) ?? blankProject(jobId, project.lang));
   }
 
   function remember(next: Project) {
     setJobsCollapsed(true);
     setProject(next);
-    setLibrary(upsertTimeline(next));
+    history.current = [];
     setSelection(null);
     setAltTarget(null);
+    setMenu(null);
+    setPrepullArm(false);
+    setDragAction(null);
   }
 
   function saveOne() {
-    setLibrary(upsertTimeline(project));
     downloadJson(`${project.title || "时间轴"}.json`, timelineFile(project));
     notify(`已保存「${project.title || "未命名"}」。`);
   }
 
   function saveAsNew() {
-    const next = { ...project, id: crypto.randomUUID() };
-    setProject(next);
-    setLibrary(upsertTimeline(next));
+    const fresh = blankProject(project.jobId, project.lang);
+    const title = ["", "标准开场", "Standard Opener"].includes(project.title.trim()) ? fresh.title : project.title;
+    const next = { ...project, id: fresh.id, title };
+    remember(next);
     downloadJson(`${next.title || "时间轴"}.json`, timelineFile(next));
     notify("已另存为一条新时间轴。");
   }
@@ -578,23 +559,20 @@ export function App() {
   function openFromLibrary(id: string) {
     const found = library.find((item) => item.id === id);
     if (!found) return;
-    setJobsCollapsed(true);
-    setAltTarget(null);
-    setProject(found);
-    setSelection(null);
+    remember(found);
     notify(`已加载「${found.title || "未命名"}」。`);
   }
 
   function deleteFromLibrary() {
-    setLibrary(removeTimeline(project.id));
-    notify("已从时间轴库移除。当前编辑内容还在。");
+    const remaining = library.filter(item => item.id !== project.id);
+    setLibrary(remaining);
+    remember(remaining[0] ?? blankProject(project.jobId, project.lang));
+    notify("已从时间轴库移除。");
   }
 
   function saveWholeLibrary() {
-    const next = upsertTimeline(project);
-    setLibrary(next);
-    downloadJson("时间轴库.json", libraryFile(next));
-    notify(`已保存时间轴库，共 ${next.length} 条。`);
+    downloadJson("时间轴库.json", libraryFile(library));
+    notify(`已保存时间轴库，共 ${library.length} 条。`);
   }
 
   async function onImportOne(event: ChangeEvent<HTMLInputElement>) {
@@ -604,9 +582,7 @@ export function App() {
     try {
       const data = JSON.parse(await file.text()) as { kind?: string; timeline?: unknown; timelines?: unknown[] };
       if (data?.kind === "ffxiv-timeline-library" && Array.isArray(data.timelines)) {
-        const merged = mergeLibrary(data.timelines);
-        setLibrary(merged.library);
-        notify(`这个文件是时间轴库，已导入，库里现在有 ${merged.total} 条。`);
+        importLibrary(data.timelines);
         return;
       }
       const timeline = normalizeProject(data?.kind === "ffxiv-timeline" ? data.timeline : data);
@@ -640,12 +616,18 @@ export function App() {
         notify("这个文件不是时间轴库。");
         return;
       }
-      const merged = mergeLibrary(list);
-      setLibrary(merged.library);
-      notify(`已导入时间轴库，新增 ${merged.added} 条，一共 ${merged.total} 条。`);
+      importLibrary(list);
     } catch {
       notify("文件读不出来。");
     }
+  }
+
+  function importLibrary(list: unknown[]) {
+    setLibrary(previous => mergeLibrary(previous, list).library);
+    history.current = [];
+    setSelection(null);
+    setAltTarget(null);
+    notify("时间轴库已导入。");
   }
 
   function openExportDialog() {
@@ -707,7 +689,7 @@ export function App() {
     selection?.kind === "prepull"
       ? undefined
       : plan.gcds.find((item) => item.entry.id === (selection?.kind === "gcd" ? selection.id : selection?.parentId));
-  const selectedWeave = selection?.kind === "weave" ? selectedPlan?.weaves.find((weave) => weave.id === selection.id) : undefined;
+  const selectedWeave = selection?.kind === "weave" && selectedPlan ? [...selectedPlan.weaves, ...selectedPlan.pets].find(w => w.id === selection.id) : undefined;
   const selectedPrepull = selection?.kind === "prepull" ? plan.prepulls.find((item) => item.entry.id === selection.id) : undefined;
   const selectedAction = selectedWeave?.action ?? selectedPrepull?.action ?? selectedPlan?.action ?? null;
 
@@ -733,8 +715,8 @@ export function App() {
           版本
           <input value={project.patch} onChange={(event) => patch({ patch: event.target.value })} />
         </label>
-        <div className="field">
-          战技 GCD
+        <div className="field" title="填写只计装备技速的基础间隔。职业特性和战斗中的加速由时间轴计算。">
+          基础战技 GCD
           <input
             type="number"
             min={1.2}
@@ -753,6 +735,8 @@ export function App() {
               </button>
             ))}
           </div>
+          {passiveHaste(project.jobId, project.level) > 0 &&
+            <span>职业攻速 −{passiveHaste(project.jobId, project.level)}%</span>}
         </div>
         <label className="check">
           <input
@@ -769,7 +753,7 @@ export function App() {
         </label>
         {!project.linkSpellGcd && (
           <label className="field">
-            魔法 GCD
+            基础魔法 GCD
             <input
               type="number"
               min={1.2}
@@ -854,8 +838,9 @@ export function App() {
             )}
           </div>
           <div className="library-bar">
+            <button type="button" onClick={() => remember(blankProject(project.jobId, project.lang))}>新建时间轴</button>
             <button type="button" onClick={saveOne}>
-              保存时间轴
+              导出时间轴
             </button>
             <button type="button" onClick={saveAsNew}>
               另存为
@@ -880,13 +865,17 @@ export function App() {
               加载时间轴
             </button>
             <button type="button" onClick={saveWholeLibrary}>
-              保存时间轴库
+              导出时间轴库
             </button>
             <button type="button" onClick={() => libraryFileRef.current?.click()}>
               导入时间轴库
             </button>
             <input ref={oneFileRef} type="file" accept="application/json,.json" hidden onChange={onImportOne} />
             <input ref={libraryFileRef} type="file" accept="application/json,.json" hidden onChange={onImportLibrary} />
+            <span className={saveFailed ? "warn" : "muted"} role="status">
+              {saveFailed ? "自动保存失败，请导出时间轴库备份" : "已自动保存"}
+            </span>
+            {migrationFailed && <span className="warn">旧版时间轴读取失败，下次启动会重试。</span>}
           </div>
           <div className="stage-scroll" ref={stageScrollRef}>
             <div className="stage-zoom-frame" style={{ width: cardSize.width * viewZoom, height: cardSize.height * viewZoom }}>
@@ -915,7 +904,7 @@ export function App() {
             project={{ ...project, spellGcd }}
             plan={selectedPlan}
             prepull={selectedPrepull}
-            weaveId={selectedWeave?.id}
+            weave={selectedWeave}
             action={selectedAction}
             onGcd={updateGcd}
             onWeave={updateWeave}
@@ -982,7 +971,7 @@ function Inspector({
   project,
   plan,
   prepull,
-  weaveId,
+  weave,
   action,
   onGcd,
   onWeave,
@@ -995,7 +984,7 @@ function Inspector({
   project: Project;
   plan: ReturnType<typeof planTimeline>["gcds"][number] | undefined;
   prepull?: PrepullPlan;
-  weaveId?: string;
+  weave?: WeavePlan;
   action: Action | null;
   onGcd: (id: string, partial: Partial<GcdEntry>) => void;
   onWeave: (parentId: string, weaveId: string, partial: Partial<WeaveEntry>) => void;
@@ -1017,6 +1006,8 @@ function Inspector({
           </p>
         </div>
         <div className="inspector-actions">
+          {action.en === "Army's Paeon" && <RepertoireInput key={prepull.entry.id} value={prepull.entry.repertoire}
+            onChange={repertoire => onPrepullAbility(prepull.entry.id, { repertoire })} />}
           <label className="field">
             使用时间
             <input
@@ -1056,13 +1047,12 @@ function Inspector({
     );
   }
   if (!plan || !action) {
-    return <footer className="inspector empty">选中时间轴上的技能后，可以改开怪前的时间、即时咏唱，或者关掉它的强化线。Delete 删除，Ctrl+Z 撤销。</footer>;
+    return <footer className="inspector empty">选中能力技可微调按下时刻。Delete 删除，Ctrl+Z 撤销。</footer>;
   }
-  const weave = weaveId ? plan.weaves.find((item) => item.id === weaveId) : undefined;
   const entry = plan.entry;
   const name = displayName(action, project.lang);
   const cast = plan.cast;
-  const free = Math.max(0, plan.span - cast);
+  const free = Math.max(0, plan.weaveEnd - plan.windowStart);
   const slots = plan.slots;
   const buffValue = weave ? entry.weaves.find((item) => item.id === weave.id)?.buffSeconds : entry.buffSeconds;
   const autoBuff = action.buff?.duration ?? 0;
@@ -1072,11 +1062,11 @@ function Inspector({
       <div>
         <strong>{name}</strong>
         <p>
-          {cast > 0
+          {weave
+            ? `${fmtTime(weave.time)}s ${action.pet ? "召唤兽行动" : "按下，硬直 " + fmtTime(weave.lock) + "s"}。`
+            : cast > 0
             ? `咏唱 ${fmtTime(cast)}s，这一段 GCD 实际间隔 ${fmtTime(plan.span)}s。咏唱时不能插能力技，结束后还剩 ${fmtTime(free)}s，最多 ${slots} 个。`
-            : isGcd(action)
-              ? `即时 GCD，间隔 ${fmtTime(plan.span)}s。最多 ${slots} 个能力技。已插入 ${plan.weaves.length} 个。`
-              : `插在这个 GCD 里，硬直 ${fmtTime(weave?.lock ?? project.weaveLock)}s。${weave?.clips ? "它超出了窗口，后面的技能会被挤后。" : "窗口还能放下它。"}`}
+            : `即时 GCD，间隔 ${fmtTime(plan.span)}s。最多 ${slots} 个能力技。已插入 ${plan.weaves.length} 个。`}
         </p>
         {plan.baseCast - cast > 0.05 && isGcd(action) && (
           <p>
@@ -1087,7 +1077,11 @@ function Inspector({
         {plan.clip > 0.02 && isGcd(action) && <p className="warn">后续 GCD 后移 {fmtTime(plan.clip)}s。</p>}
       </div>
       <div className="inspector-actions">
-        {isGcd(action) && action.category === "spell" && (
+        {weave && <WeavePosition key={weave.id} plan={plan} weave={weave}
+          onChange={offset => onWeave(entry.id, weave.id, { offset })} />}
+        {weave && action.en === "Army's Paeon" && <RepertoireInput key={weave.id} value={entry.weaves.find(w => w.id === weave.id)?.repertoire}
+          onChange={repertoire => onWeave(entry.id, weave.id, { repertoire })} />}
+        {isGcd(action) && action.cast > 0 && (
           <label className="check">
             <input type="checkbox" checked={entry.instant} onChange={(event) => onGcd(entry.id, { instant: event.target.checked })} />
             视为即时
@@ -1138,10 +1132,10 @@ function Inspector({
             }}
           />
         </label>
-        <button type="button" onClick={() => (weave ? onMoveWeave(-1) : onMoveGcd(-1))}>
+        <button type="button" disabled={!!action.pet} onClick={() => (weave ? onMoveWeave(-1) : onMoveGcd(-1))}>
           前移
         </button>
-        <button type="button" onClick={() => (weave ? onMoveWeave(1) : onMoveGcd(1))}>
+        <button type="button" disabled={!!action.pet} onClick={() => (weave ? onMoveWeave(1) : onMoveGcd(1))}>
           后移
         </button>
         <button type="button" onClick={onRemove}>
@@ -1150,6 +1144,58 @@ function Inspector({
       </div>
     </footer>
   );
+}
+
+function insertWeave(entries: GcdEntry[], parentId: string, weave: WeaveEntry, beforeId: string | null) {
+  return entries.map(entry => {
+    if (entry.id !== parentId) return entry;
+    const weaves = entry.weaves.slice();
+    const index = beforeId ? weaves.findIndex(w => w.id === beforeId) : -1;
+    weaves.splice(index < 0 ? weaves.length : index, 0, weave);
+    return { ...entry, weaves };
+  });
+}
+
+function WeavePosition({ plan, weave, onChange }: { plan: GcdPlan; weave: WeavePlan; onChange: (n: number | undefined) => void }) {
+  const i = plan.weaves.indexOf(weave);
+  const { min, max } = weave.action.pet ? { min: 0, max: round2(plan.weaveEnd - plan.time - WEAVE_MARGIN) }
+    : weaveRange(plan, plan.weaves[i - 1], plan.weaves[i + 1], weave.lock);
+  const current = round2(weave.time - plan.time);
+  const [text, setText] = useState(current.toFixed(2));
+  useEffect(() => setText(current.toFixed(2)), [current]);
+  function commitTime() {
+    const n = text.trim() ? Number(text) : NaN;
+    const next = Number.isFinite(n) ? round2(clamp(n, min, max)) : current;
+    setText(next.toFixed(2));
+    if (max >= min && next !== current) onChange(next);
+  }
+  return <div className="weave-adjust">
+    <label className="field">GCD 后（秒）
+      <input type="number" step="0.01" min={min} max={max} value={text} disabled={max < min}
+        onChange={e => setText(e.target.value)} onBlur={commitTime}
+        onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} />
+    </label>
+    <button type="button" aria-label="提前 0.01 秒" disabled={current <= min || max < min}
+      onClick={() => onChange(round2(Math.max(min, current - 0.01)))}>−0.01</button>
+    <button type="button" aria-label="推迟 0.01 秒" disabled={current >= max || max < min}
+      onClick={() => onChange(round2(Math.min(max, current + 0.01)))}>+0.01</button>
+    <button type="button" onClick={() => onChange(undefined)}>{weave.action.pet ? "自动位置" : "恢复居中"}</button>
+  </div>;
+}
+
+function RepertoireInput({ value, onChange }: { value?: number[]; onChange: (gains: number[]) => void }) {
+  const formatted = (value ?? []).join(", ");
+  const [text, setText] = useState(formatted);
+  useEffect(() => setText(formatted), [formatted]);
+  return <label className="field">诗心触发（开歌后秒数）
+    <input value={text} placeholder="如 3, 6, 12, 18" title="最多 4 次，留空表示没有触发"
+      onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+      onBlur={() => {
+        const gains = repertoireGains(text.trim().split(/[，,、\s]+/).filter(Boolean).map(Number));
+        setText(gains.join(", "));
+        if (formatted !== gains.join(", ")) onChange(gains);
+      }} />
+  </label>;
 }
 
 function canTakeAlt(entry: { actionId: string; alts?: string[] }, actionId: string) {
@@ -1167,7 +1213,7 @@ function clamp(n: number, min: number, max: number) {
 }
 
 function defaultPrepullLead(existing: PrepullAbility[], lock: number, actions: Map<string, Action>, weaveLock: number) {
-  const spans = existing
+  const spans = existing.filter(item => !actions.get(item.actionId)?.pet)
     .map((item) => {
       const action = actions.get(item.actionId);
       const itemLock = action?.animationLock || weaveLock;

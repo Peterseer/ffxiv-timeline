@@ -3,7 +3,8 @@
 interface Window {
   timelineDesktop?: {
     legacyDrafts: () => Promise<{ draft?: unknown; library?: unknown }[]>;
-    savePng: (filename: string, bytes: ArrayBuffer) => Promise<string | null>;
+    choosePng: (filename: string) => Promise<string | null>;
+    savePng: (filePath: string, bytes: ArrayBuffer) => Promise<void>;
     revealPng: (filePath: string) => Promise<void>;
   };
 }

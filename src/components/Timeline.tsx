@@ -17,8 +17,6 @@ type Props = {
   cardRef: RefObject<HTMLDivElement | null>;
   onSelect: (selection: Selection) => void;
   onContext: (point: { x: number; y: number }, target: SlotRef) => void;
-  onLead: (id: string, lead: number) => void;
-  onPrepullLead: (id: string, lead: number) => void;
   onReorder: (from: SlotRef, to: InsertTarget) => void;
   dragAction: Action | null;
   onInsert: (actionId: string, target: InsertTarget | null) => void;
@@ -40,8 +38,6 @@ export function Timeline({
   cardRef,
   onSelect,
   onContext,
-  onLead,
-  onPrepullLead,
   onReorder,
   dragAction,
   onInsert,
@@ -49,6 +45,7 @@ export function Timeline({
   const job = jobById(project.jobId);
   const lang = project.lang;
   const drag = useRef<SlotRef | null>(null);
+  const gcdGrabOffset = useRef(0);
   const sourceAction = useRef<Action | null>(null);
   const pan = useRef<{ x: number; left: number; scroller: HTMLElement } | null>(null);
   const lastPositions = useRef(new Map<string, number>());
@@ -128,9 +125,13 @@ export function Timeline({
     const firstTime = actionTimes.reduce((first, time) => Math.min(first, time), 0);
     const actionEnd = round2(actionTimes.reduce((last, time) => Math.max(last, time), actionTimes[0] ?? 0));
     const minT = scale(firstTime) - 0.35;
-    const x = (time: number) => PAD + (scale(time) - minT) * pxPerSec;
+    const pullX = PAD + (scale(0) - minT) * pxPerSec;
+    const opener = plans.find(plan => plan.canDelayPull);
+    // Reserve the icon's left half at pull. An edited delay still moves the entire rotation to scale.
+    const pullGap = opener ? Math.max(0, ICON / 2 + 8 - (opener.time - (opener.entry.pullDelay ?? 0)) * pxPerSec) : 0;
+    const x = (time: number) => PAD + (scale(time) - minT) * pxPerSec + (time >= 0 ? pullGap : 0);
     const width = Math.max(720, Math.ceil(x(Math.max(0, actionEnd)) + ICON / 2 + PAD));
-    return { x, actionEnd, width, rows: packBuffs(buffs) };
+    return { x, pullX, actionEnd, width, rows: packBuffs(buffs) };
   }, [plans, prepulls, buffs, pxPerSec, project.weaponGcd]);
 
   const draggingAbility = (!!dragAction && !isGcd(dragAction)) || internalKind === "ability";
@@ -146,10 +147,18 @@ export function Timeline({
     const scaleY = rect.height / canvas.offsetHeight || 1;
     const x = (event.clientX - rect.left) / scaleX;
     const y = (event.clientY - rect.top) / scaleY;
-    const pullX = layout.x(0);
+    const pullX = layout.pullX;
     if (kind === "gcd") {
       if (y < 295 || y > 490) return { target: null, x, y: 350, label: "请拖到 GCD 时间轴" };
-      const prepull = x < pullX - 18;
+      const prepull = x < pullX;
+      const opener = drag.current?.kind === "gcd" ? plans.find(p => p.canDelayPull && p.entry.id === drag.current?.id) : undefined;
+      if (opener && !prepull && x < layout.x(opener.windowEnd)) {
+        const baseTime = round2(opener.time - (opener.entry.pullDelay ?? 0));
+        const baseX = layout.x(baseTime);
+        const seconds = Math.max(0, round2((x - gcdGrabOffset.current - baseX) / pxPerSec));
+        return { target: { kind: "pull-delay", id: opener.entry.id, seconds } as InsertTarget,
+          x: baseX + seconds * pxPerSec, y: 350, label: "起手 · " + fmtTime(baseTime + seconds) + "s" };
+      }
       const region = plans.filter((plan) => plan.entry.prepull === prepull);
       const before = region.find((plan) => x <= layout.x(plan.time) + ICON * 0.25);
       const beforeId = before?.entry.id ?? (prepull ? plans.find((plan) => !plan.entry.prepull)?.entry.id ?? null : null);
@@ -164,7 +173,7 @@ export function Timeline({
       const right = layout.x(plan.weaveEnd);
       return x >= left && x < right;
     });
-    if (x < pullX - 18 && !parent) {
+    if (x < pullX && !parent) {
       const lead = Math.max(0, Math.min(30, (pullX - x) / pxPerSec));
       return { target: { kind: "prepull-ability", lead } as InsertTarget, x, y: 267, label: "开怪前能力技" };
     }
@@ -223,12 +232,8 @@ export function Timeline({
       </header>
 
       <div
-        className="canvas"
+        className={"canvas" + (internalKind || dragAction ? " is-dragging" : "")}
         style={{ width: layout.width, height: canvasHeight(layout.rows.length) }}
-        onMouseDown={(event) => {
-          if (event.button !== 0) return;
-          if (event.target === event.currentTarget) onSelect(null);
-        }}
         onDragOver={(event) => {
           const kind = activeKind(event);
           if (!kind) return;
@@ -255,7 +260,7 @@ export function Timeline({
 
       >
         {preview && <div className={"drop-preview" + (preview.target ? " is-valid" : " is-invalid")} style={{ transform: "translate3d(" + preview.x + "px," + preview.y + "px,0)" }}><span className="drop-preview-line" /><span className="drop-preview-label">{preview.target ? "✓ " : "× "}{preview.label}</span></div>}
-        <div className="pull" style={{ left: layout.x(0) }}>
+        <div className="pull" style={{ left: layout.pullX }}>
           <span>{lang === "cn" ? "开怪" : "Pull"}</span>
         </div>
 
@@ -283,13 +288,8 @@ export function Timeline({
           const left = layout.x(item.time + item.lock / 2);
           return (
             <div key={item.entry.id}>
-              <PrepullTime
-                time={item.time}
-                left={left}
-                max={30}
-                label={`${name} 开怪前开始时间`}
-                onCommit={(lead) => onPrepullLead(item.entry.id, lead)}
-              />
+              <button type="button" className="prepull-time" style={{ left }} aria-label={`${name} 开怪前开始时间`}
+                onClick={() => onSelect(slot)}>{fmtTime(item.time)}</button>
               <button
                 type="button"
                 draggable
@@ -326,8 +326,9 @@ export function Timeline({
           const slot: SlotRef = { kind: "gcd", id: plan.entry.id };
           return (
             <div key={plan.entry.id}>
-              {plan.index === 0 && (
-                <PrepullTime time={plan.time} left={layout.x(plan.time)} onCommit={(lead) => onLead(plan.entry.id, lead)} />
+              {plan.entry.prepull && (
+                <button type="button" className="prepull-time" style={{ left: layout.x(plan.time) }} aria-label={`${name} 开怪前开始时间`}
+                  onClick={() => onSelect(slot)}>{fmtTime(plan.time)}</button>
               )}
               <button
                 type="button"
@@ -336,14 +337,18 @@ export function Timeline({
                 style={{ left: layout.x(plan.time) }}
                 data-gcd={plan.entry.id}
                 data-slot-id={plan.entry.id}
-                title={name}
+                title={name + " · " + fmtTime(plan.time) + "s" + (plan.canDelayPull ? (lang === "cn" ? " · 拖动微调起手" : " · Drag to adjust opener") : "")}
                 onClick={() => onSelect(slot)}
                 onContextMenu={(event) => {
                   event.preventDefault();
                   onSelect(slot);
                   onContext({ x: event.clientX, y: event.clientY }, slot);
                 }}
-                onDragStart={(event) => { drag.current = slot; sourceAction.current = plan.action; setInternalKind("gcd"); event.dataTransfer.effectAllowed = "move"; }}
+                onDragStart={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  gcdGrabOffset.current = (event.clientX - rect.left - rect.width / 2) * event.currentTarget.offsetWidth / rect.width;
+                  drag.current = slot; sourceAction.current = plan.action; setInternalKind("gcd"); event.dataTransfer.effectAllowed = "move";
+                }}
                 onDragEnd={clearDrag}
 
               >
@@ -375,8 +380,9 @@ export function Timeline({
                 const weaveSlot: SlotRef = { kind: "weave", id: weave.id, parentId: plan.entry.id };
                 const pet = !!weave.action.pet;
                 const displayX = pet ? layout.x(weave.time) : weaveXs[index];
-                const raised = !pet && index === 1 && displayX - weaveXs[0] < iconSize + 8;
-                const labelWidth = pet ? 90 : Math.min(170, Math.max(24, cells.slotWidth - 8));
+                const availableWidth = plan.weaves.length === 1 ? cells.right - cells.left : cells.slotWidth;
+                const labelWidth = pet ? 90 : Math.min(170, Math.max(80, availableWidth - 8));
+                const raised = !pet && index === 1 && displayX - weaveXs[0] < Math.max(iconSize, labelWidth) + 4;
                 return (
                   <button
                     type="button"
@@ -441,47 +447,6 @@ export function Timeline({
         {plans.length === 0 && prepulls.length === 0 && <div className="empty-hint">从左侧点一个战技、魔法或开怪前能力技，开始排这条时间轴</div>}
       </div>
     </div>
-  );
-}
-
-function PrepullTime({
-  time,
-  left,
-  max = 15,
-  label = "开怪前开始时间",
-  onCommit,
-}: {
-  time: number;
-  left: number;
-  max?: number;
-  label?: string;
-  onCommit: (lead: number) => void;
-}) {
-  const [text, setText] = useState(fmtTime(time));
-  useEffect(() => setText(fmtTime(time)), [time]);
-
-  function commit() {
-    const n = Number(text);
-    if (!Number.isFinite(n)) {
-      setText(fmtTime(time));
-      return;
-    }
-    const lead = Math.min(max, Math.max(0, round2(n <= 0 ? -n : n)));
-    onCommit(lead);
-  }
-
-  return (
-    <input
-      className="prepull-time"
-      style={{ left }}
-      aria-label={label}
-      value={text}
-      onChange={(event) => setText(event.target.value)}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") event.currentTarget.blur();
-      }}
-    />
   );
 }
 

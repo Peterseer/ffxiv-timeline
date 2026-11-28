@@ -27,7 +27,7 @@ function read(key: string): unknown {
 }
 
 function projects(raw: unknown): Project[] {
-  return Array.isArray(raw) ? raw.map(normalizeProject).filter((p): p is Project => p !== null) : [];
+  return Array.isArray(raw) ? raw.map(item => normalizeProject(item)).filter((p): p is Project => p !== null) : [];
 }
 
 /** Most recently opened first. The active timeline and its edits are one atomic write. */
@@ -78,7 +78,8 @@ export function mergeLibrary(library: Project[], incoming: unknown[]) {
   const byId = new Map(library.map((item) => [item.id, item]));
   let added = 0;
   for (const raw of incoming) {
-    const project = normalizeProject(raw);
+    const existing = raw && typeof raw === "object" && "id" in raw && typeof raw.id === "string" ? byId.get(raw.id) : undefined;
+    const project = normalizeProject(raw, existing);
     if (!project) continue;
     if (!byId.has(project.id)) added += 1;
     byId.set(project.id, project);
@@ -105,7 +106,11 @@ export function downloadJson(filename: string, data: unknown) {
   URL.revokeObjectURL(url);
 }
 
-export function normalizeProject(raw: unknown): Project | null {
+function timestamp(value: unknown) {
+  return typeof value === "number" && Number.isFinite(new Date(value).getTime()) ? value : null;
+}
+
+export function normalizeProject(raw: unknown, existing?: Project): Project | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Partial<Project>;
   if (typeof value.jobId !== "string" || !Array.isArray(value.entries)) return null;
@@ -138,6 +143,9 @@ export function normalizeProject(raw: unknown): Project | null {
   return {
     id: typeof value.id === "string" && value.id ? value.id : crypto.randomUUID(),
     title: typeof value.title === "string" ? value.title : "未命名",
+    createdAt: timestamp(value.createdAt) ?? existing?.createdAt ?? null,
+    updatedAt: timestamp(value.updatedAt) ?? existing?.updatedAt ?? null,
+    favorite: typeof value.favorite === "boolean" ? value.favorite : existing?.favorite ?? false,
     jobId: value.jobId,
     level: clamp(value.level, 1, 100, 100),
     patch: typeof value.patch === "string" && value.patch && value.patch !== "Dawntrail Patch 7.5" ? value.patch : "金曦之遗辉 7.5",
@@ -201,6 +209,7 @@ function normalizeEntry(raw: GcdEntry): GcdEntry | null {
   if (!raw || typeof raw.id !== "string" || typeof raw.actionId !== "string") return null;
   return {
     ...raw,
+    pullDelay: typeof raw.pullDelay === "number" && Number.isFinite(raw.pullDelay) && raw.pullDelay > 0 ? raw.pullDelay : undefined,
     alts: stringList(raw.alts),
     weaves: (Array.isArray(raw.weaves) ? raw.weaves : [])
       .filter(w => w && typeof w.id === "string" && typeof w.actionId === "string")

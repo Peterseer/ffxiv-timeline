@@ -3,6 +3,10 @@ import type { ChangeEvent } from "react";
 import { toBlob } from "html-to-image";
 import { Palette } from "./components/Palette";
 import { Timeline } from "./components/Timeline";
+import { TimelineLibrary } from "./components/TimelineLibrary";
+import { ResizableSkillPanel } from "./components/ResizableSkillPanel";
+import { SkillTimingEditor, timingAdjustment } from "./components/SkillTimingEditor";
+import { useTimelineZoom } from "./components/useTimelineZoom";
 import { actionMap, actionsForJob, buffLabel, displayName, jobById } from "./lib/actions";
 import {
   downloadJson,
@@ -16,10 +20,9 @@ import {
   timelineFile,
   withActive,
 } from "./lib/storage";
-import { paladinOpener } from "./lib/sample";
-import { fmtTime, isGcd, planTimeline, round2, weaveRange, WEAVE_MARGIN } from "./lib/timing";
+import { fmtTime, isGcd, planTimeline, round2 } from "./lib/timing";
 import { passiveHaste, repertoireGains } from "./lib/haste";
-import type { GcdPlan, PrepullPlan, WeavePlan } from "./lib/timing";
+import type { PrepullPlan, WeavePlan } from "./lib/timing";
 import type { Action, GcdEntry, InsertTarget, PrepullAbility, Project, Selection, SlotRef, WeaveEntry } from "./types";
 
 type HistorySnap = { entries: GcdEntry[]; prepulls: PrepullAbility[] };
@@ -28,8 +31,12 @@ const GCD_PRESETS = [2.5, 2.45, 2.4, 2.14];
 
 function blankProject(jobId = "paladin", lang: Project["lang"] = "cn"): Project {
   const job = jobById(jobId);
+  const now = Date.now();
   return {
     id: crypto.randomUUID(),
+    createdAt: now,
+    updatedAt: now,
+    favorite: false,
     title: lang === "cn" ? job.cn + "标准开场" : job.en + " Standard Opener",
     jobId,
     level: 100,
@@ -45,18 +52,17 @@ function blankProject(jobId = "paladin", lang: Project["lang"] = "cn"): Project 
 }
 
 export function App({ migrationFailed = false }: { migrationFailed?: boolean }) {
-  const [library, setLibrary] = useState(() => loadWorkspace(() => ({ ...blankProject(), entries: safeOpener() })));
+  const [library, setLibrary] = useState(() => loadWorkspace(() => blankProject()));
   const project = library[0];
   const [saveFailed, setSaveFailed] = useState(false);
   const [selection, setSelection] = useState<Selection>(null);
   const pxPerSec = 118;
-  const [viewZoom, setViewZoom] = useState(1);
+  const { zoom: viewZoom, zoomTo, viewportRef, scroller: stageScrollRef, frame: zoomFrame } = useTimelineZoom();
   const [cardSize, setCardSize] = useState({ width: 720, height: 620 });
   const [prepullArm, setPrepullArm] = useState(false);
   const [toast, setToast] = useState("");
   const [exporting, setExporting] = useState(false);
-  const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const [exportName, setExportName] = useState("");
+  const exportInProgress = useRef(false);
   const [lastExportPath, setLastExportPath] = useState<string | null>(null);
   const [recent, setRecent] = useState<string[]>(() => loadRecent(project.jobId));
   const [jobsCollapsed, setJobsCollapsed] = useState(() => project.entries.length > 0 || project.prepulls.length > 0);
@@ -65,8 +71,6 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   const [menu, setMenu] = useState<{ x: number; y: number; target: SlotRef } | null>(null);
   const history = useRef<HistorySnap[]>([]);
   const cardRef = useRef<HTMLDivElement>(null);
-  const stageScrollRef = useRef<HTMLDivElement>(null);
-  const previousZoom = useRef(1);
   const toastTimer = useRef(0);
   const oneFileRef = useRef<HTMLInputElement>(null);
   const libraryFileRef = useRef<HTMLInputElement>(null);
@@ -102,17 +106,6 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
-
-  useLayoutEffect(() => {
-    const scroller = stageScrollRef.current;
-    const before = previousZoom.current;
-    previousZoom.current = viewZoom;
-    if (!scroller || before === viewZoom) return;
-    const ratio = viewZoom / before;
-    const padding = 18;
-    scroller.scrollLeft = (scroller.scrollLeft + scroller.clientWidth / 2 - padding) * ratio + padding - scroller.clientWidth / 2;
-    scroller.scrollTop = (scroller.scrollTop + scroller.clientHeight / 2 - padding) * ratio + padding - scroller.clientHeight / 2;
-  }, [viewZoom]);
 
   useLayoutEffect(() => {
     try {
@@ -161,7 +154,8 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   }
 
   function setProject(next: Project) {
-    setLibrary(previous => withActive(previous, next));
+    const edited = { ...next, updatedAt: Date.now() };
+    setLibrary(previous => withActive(previous, edited));
   }
 
   function commit(entries: GcdEntry[], prepulls: PrepullAbility[] = project.prepulls) {
@@ -275,7 +269,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
 
   function insertAction(actionId: string, target: InsertTarget | null) {
     const action = byId.get(actionId);
-    if (!action || !target) return;
+    if (!action || !target || target.kind === "pull-delay") return;
     if (isGcd(action) !== (target.kind === "gcd-place")) return;
     touchRecent(action);
     if (target.kind === "gcd-place") {
@@ -463,11 +457,21 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   }
 
   function reorder(from: SlotRef, target: InsertTarget) {
+    if (target.kind === "pull-delay") {
+      const first = plan.gcds.find(p => p.canDelayPull);
+      if (from.kind === "gcd" && first?.entry.id === from.id && target.id === from.id) {
+        if (target.seconds !== (first.entry.pullDelay ?? 0)) updateGcd(from.id, { pullDelay: target.seconds || undefined });
+        setSelection(from);
+      }
+      return;
+    }
     if (from.kind === "gcd") {
-      if (target.kind !== "gcd-place" || from.id === target.beforeId) return;
+      if (target.kind !== "gcd-place") return;
       const entries = project.entries.slice();
       const atFrom = entries.findIndex((item) => item.id === from.id);
       if (atFrom < 0) return;
+      setSelection(from);
+      if (from.id === target.beforeId) return;
       const [item] = entries.splice(atFrom, 1);
       const at = target.beforeId ? entries.findIndex((entry) => entry.id === target.beforeId) : entries.length;
       entries.splice(at < 0 ? entries.length : at, 0, { ...item, prepull: target.prepull, lead: target.prepull ? item.lead : null });
@@ -494,6 +498,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
       const prepulls = project.prepulls.filter((item) => item.id !== from.id);
       if (target.kind === "prepull-ability") {
         commit(project.entries, [...prepulls, { ...moving, lead: clamp(round2(target.lead), 0, 30) }]);
+        setSelection(from);
         return;
       }
       const weave: WeaveEntry = { id: moving.id, actionId: moving.actionId, slot: target.slot, offset: target.offset, alts: moving.alts, buffSeconds: moving.buffSeconds, repertoire: moving.repertoire };
@@ -521,11 +526,6 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
     setSelection({ kind: "weave", id: weave.id, parentId: target.parentId });
   }
 
-  function loadSample() {
-    remember({ ...blankProject("paladin", project.lang), entries: paladinOpener() });
-    notify("已载入骑士标准开场。");
-  }
-
   function changeJob(jobId: string) {
     if (jobId === project.jobId) return;
     remember(library.find(item => item.jobId === jobId) ?? blankProject(jobId, project.lang));
@@ -533,7 +533,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
 
   function remember(next: Project) {
     setJobsCollapsed(true);
-    setProject(next);
+    setLibrary(previous => withActive(previous, next));
     history.current = [];
     setSelection(null);
     setAltTarget(null);
@@ -550,7 +550,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   function saveAsNew() {
     const fresh = blankProject(project.jobId, project.lang);
     const title = ["", "标准开场", "Standard Opener"].includes(project.title.trim()) ? fresh.title : project.title;
-    const next = { ...project, id: fresh.id, title };
+    const next = { ...project, id: fresh.id, createdAt: fresh.createdAt, updatedAt: fresh.updatedAt, favorite: false, title };
     remember(next);
     downloadJson(`${next.title || "时间轴"}.json`, timelineFile(next));
     notify("已另存为一条新时间轴。");
@@ -585,7 +585,9 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
         importLibrary(data.timelines);
         return;
       }
-      const timeline = normalizeProject(data?.kind === "ffxiv-timeline" ? data.timeline : data);
+      const raw = data?.kind === "ffxiv-timeline" ? data.timeline : data;
+      const existing = raw && typeof raw === "object" && "id" in raw ? library.find(p => p.id === raw.id) : undefined;
+      const timeline = normalizeProject(raw, existing);
       if (!timeline) {
         notify("这个文件不是时间轴。");
         return;
@@ -630,21 +632,19 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
     notify("时间轴库已导入。");
   }
 
-  function openExportDialog() {
-    if (exporting) return;
-    setExportName(project.title || "时间轴");
-    setExportDialogOpen(true);
-  }
-
   async function exportPng() {
     const node = cardRef.current;
-    if (!node || exporting) return;
-    const name = exportName.trim().replace(/\.png$/i, "") || "时间轴";
-    setExportDialogOpen(false);
+    if (!node || exportInProgress.current) return;
+    exportInProgress.current = true;
+    const name = project.title.trim().replace(/\.png$/i, "") || "时间轴";
+    const filename = name.replace(/[\\/:*?"<>|]/g, "_") + ".png";
     setLastExportPath(null);
     setExporting(true);
-    node.classList.add("exporting");
     try {
+      const desktop = window.timelineDesktop;
+      const filePath = desktop ? await desktop.choosePng(filename) : null;
+      if (desktop && !filePath) return;
+      node.classList.add("exporting");
       await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
       const width = node.scrollWidth;
       const height = node.scrollHeight;
@@ -656,13 +656,10 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
         cacheBust: false,
       });
       if (!blob) throw new Error("无法生成图片");
-      const filename = name.replace(/[\\/:*?"<>|]/g, "_") + ".png";
-      if (window.timelineDesktop) {
-        const filePath = await window.timelineDesktop.savePng(filename, await blob.arrayBuffer());
-        if (filePath) {
-          setLastExportPath(filePath);
-          notify("图片已保存。");
-        }
+      if (desktop && filePath) {
+        await desktop.savePng(filePath, await blob.arrayBuffer());
+        setLastExportPath(filePath);
+        notify("图片已保存。");
       } else {
         const url = URL.createObjectURL(blob);
         const link = document.createElement("a");
@@ -677,10 +674,11 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
     } catch (error) {
       console.error("PNG export failed", error);
       notify(String(error).includes("SAVE_DIALOG_FAILED")
-        ? "保存窗口异常退出。请在这里填好中文名称，再打开保存窗口重试。"
+        ? "系统保存窗口未能完成，请重新导出。"
         : "导出失败，请缩小时间轴或检查保存位置后重试。");
     } finally {
       node.classList.remove("exporting");
+      exportInProgress.current = false;
       setExporting(false);
     }
   }
@@ -692,6 +690,22 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   const selectedWeave = selection?.kind === "weave" && selectedPlan ? [...selectedPlan.weaves, ...selectedPlan.pets].find(w => w.id === selection.id) : undefined;
   const selectedPrepull = selection?.kind === "prepull" ? plan.prepulls.find((item) => item.entry.id === selection.id) : undefined;
   const selectedAction = selectedWeave?.action ?? selectedPrepull?.action ?? selectedPlan?.action ?? null;
+  const adjustment = selection?.kind === "weave" && !selectedWeave ? null : timingAdjustment(
+    selectedPlan, selectedWeave, selectedPrepull, selectedPlan ? plan.gcds[plan.gcds.indexOf(selectedPlan) + 1] : undefined,
+  );
+
+  function changeTiming(seconds: number | undefined) {
+    if (selectedPrepull) {
+      const others = project.prepulls.filter(p => p.id !== selectedPrepull.entry.id);
+      const lead = seconds !== undefined ? -seconds : selectedPrepull.action.pet ? 0 : defaultPrepullLead(others, selectedPrepull.lock, byId, project.weaveLock);
+      updatePrepull(selectedPrepull.entry.id, { lead });
+    } else if (selectedPlan) {
+      const id = selectedPlan.entry.id;
+      if (selectedWeave) updateWeave(id, selectedWeave.id, { offset: seconds });
+      else if (selectedPlan.entry.prepull) updateGcd(id, { lead: seconds === undefined ? null : -seconds });
+      else if (selectedPlan.canDelayPull) updateGcd(id, { pullDelay: seconds });
+    }
+  }
 
   return (
     <div className="app">
@@ -786,49 +800,61 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
       </header>
 
       <div className="workspace">
-        <Palette
-          project={{ ...project, spellGcd }}
-          actions={actions}
-          recent={recentActions}
-          jobsCollapsed={jobsCollapsed}
-          altArmed={!!altTarget}
-          onPick={addAction}
-          onJob={changeJob}
-          onToggleJobs={() => setJobsCollapsed((value) => !value)}
-          onDragAction={setDragAction}
-        />
+        <TimelineLibrary library={library} onOpen={openFromLibrary}
+          onNew={() => remember(blankProject(project.jobId, project.lang))}
+          onFavorite={id => setLibrary(previous => previous.map(item => item.id === id ? { ...item, favorite: !item.favorite } : item))}
+          saveFailed={saveFailed} migrationFailed={migrationFailed}>
+          <button type="button" onClick={() => oneFileRef.current?.click()}>加载时间轴</button>
+          <button type="button" onClick={saveOne}>导出时间轴</button>
+          <button type="button" onClick={saveAsNew}>另存为</button>
+          <button type="button" onClick={deleteFromLibrary}>移除当前时间轴</button>
+          <button type="button" onClick={() => libraryFileRef.current?.click()}>导入时间轴库</button>
+          <button type="button" onClick={saveWholeLibrary}>导出时间轴库</button>
+          <input ref={oneFileRef} type="file" accept="application/json,.json" hidden onChange={onImportOne} />
+          <input ref={libraryFileRef} type="file" accept="application/json,.json" hidden onChange={onImportLibrary} />
+        </TimelineLibrary>
+        <ResizableSkillPanel>
+          <Palette
+            project={{ ...project, spellGcd }}
+            actions={actions}
+            recent={recentActions}
+            jobsCollapsed={jobsCollapsed}
+            altArmed={!!altTarget}
+            onPick={addAction}
+            onJob={changeJob}
+            onToggleJobs={() => setJobsCollapsed((value) => !value)}
+            onDragAction={setDragAction}
+          />
+        </ResizableSkillPanel>
         <main className="stage">
           <div className="stage-tools">
             <div className="pull-mode">
               <span>下一发</span>
-              <span className={!prepullArm ? "is-active" : ""}>开怪后</span>
-              <button type="button" role="switch" aria-label="下一发放在开怪前" aria-checked={prepullArm} className="pull-switch" onClick={() => setPrepullArm((value) => !value)}><span /></button>
               <span className={prepullArm ? "is-active" : ""}>开怪前</span>
+              <button type="button" role="switch" aria-label="下一发放在开怪后" aria-checked={!prepullArm} className="pull-switch" onClick={() => setPrepullArm((value) => !value)}><span /></button>
+              <span className={!prepullArm ? "is-active" : ""}>开怪后</span>
             </div>
             <div className="view-zoom" role="group" aria-label="时间轴视图缩放">
               <span>视图</span>
-              <button type="button" aria-label="缩小时间轴视图" disabled={viewZoom <= 0.1} onClick={() => setViewZoom((value) => Math.max(0.1, Math.round((value - 0.1) * 100) / 100))}>−</button>
-              <input type="range" min={10} max={200} step={1} value={Math.round(viewZoom * 100)} aria-label="时间轴视图缩放比例" onChange={(event) => setViewZoom(Number(event.target.value) / 100)} />
-              <button type="button" aria-label="放大时间轴视图" disabled={viewZoom >= 2} onClick={() => setViewZoom((value) => Math.min(2, Math.round((value + 0.1) * 100) / 100))}>＋</button>
-              <button type="button" className="view-zoom-value" title="恢复 100% 视图" onClick={() => setViewZoom(1)}>{Math.round(viewZoom * 100)}%</button>
+              <button type="button" aria-label="缩小时间轴视图" disabled={viewZoom <= 0.1} onClick={() => zoomTo(round2(viewZoom - 0.1))}>−</button>
+              <input type="range" min={10} max={200} step={1} value={Math.round(viewZoom * 100)} aria-label="时间轴视图缩放比例" onChange={(event) => zoomTo(Number(event.target.value) / 100)} />
+              <button type="button" aria-label="放大时间轴视图" disabled={viewZoom >= 2} onClick={() => zoomTo(round2(viewZoom + 0.1))}>＋</button>
+              <button type="button" className="view-zoom-value" title="恢复 100% 视图" onClick={() => zoomTo(1)}>{Math.round(viewZoom * 100)}%</button>
               <button type="button" title="将整条时间轴适应当前窗口" onClick={() => {
                 const scroller = stageScrollRef.current;
                 if (!scroller) return;
                 const ratio = Math.min((scroller.clientWidth - 36) / cardSize.width, (scroller.clientHeight - 36) / cardSize.height);
-                setViewZoom(clamp(Math.floor(ratio * 100) / 100, 0.1, 2));
+                zoomTo(Math.floor(ratio * 100) / 100);
               }}>适应</button>
 
             </div>
-            <button type="button" onClick={loadSample}>
-              骑士示例
-            </button>
             <button type="button" onClick={() => { commit([]); setSelection(null); }}>
               清空
             </button>
             <button type="button" onClick={undo}>
               撤销
             </button>
-            <button type="button" className="primary" onClick={openExportDialog} disabled={exporting}>
+            <button type="button" className="primary" onClick={exportPng} disabled={exporting}>
               {exporting ? "正在导出…" : "导出图片"}
             </button>
             {lastExportPath && window.timelineDesktop && (
@@ -837,68 +863,34 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
               </button>
             )}
           </div>
-          <div className="library-bar">
-            <button type="button" onClick={() => remember(blankProject(project.jobId, project.lang))}>新建时间轴</button>
-            <button type="button" onClick={saveOne}>
-              导出时间轴
-            </button>
-            <button type="button" onClick={saveAsNew}>
-              另存为
-            </button>
-            <label className="library-pick">
-              时间轴库
-              <select value={library.some((item) => item.id === project.id) ? project.id : ""} onChange={(event) => openFromLibrary(event.target.value)}>
-                <option value="" disabled>
-                  {library.length ? "选择一条" : "还没有保存"}
-                </option>
-                {library.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {(item.title || "未命名") + " · " + jobById(item.jobId).cn}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button type="button" onClick={deleteFromLibrary} disabled={!library.some((item) => item.id === project.id)}>
-              从库移除
-            </button>
-            <button type="button" onClick={() => oneFileRef.current?.click()}>
-              加载时间轴
-            </button>
-            <button type="button" onClick={saveWholeLibrary}>
-              导出时间轴库
-            </button>
-            <button type="button" onClick={() => libraryFileRef.current?.click()}>
-              导入时间轴库
-            </button>
-            <input ref={oneFileRef} type="file" accept="application/json,.json" hidden onChange={onImportOne} />
-            <input ref={libraryFileRef} type="file" accept="application/json,.json" hidden onChange={onImportLibrary} />
-            <span className={saveFailed ? "warn" : "muted"} role="status">
-              {saveFailed ? "自动保存失败，请导出时间轴库备份" : "已自动保存"}
-            </span>
-            {migrationFailed && <span className="warn">旧版时间轴读取失败，下次启动会重试。</span>}
-          </div>
-          <div className="stage-scroll" ref={stageScrollRef}>
-            <div className="stage-zoom-frame" style={{ width: cardSize.width * viewZoom, height: cardSize.height * viewZoom }}>
-              <div className="stage-zoom-content" style={{ transform: "scale(" + viewZoom + ")" }}>
-                <Timeline
-                  project={{ ...project, spellGcd }}
-                  plans={plan.gcds}
-                  prepulls={plan.prepulls}
-                  buffs={plan.buffs}
-                  selection={selection}
-                  altTarget={altTarget}
-                  pxPerSec={pxPerSec}
-                  cardRef={cardRef}
-                  onSelect={setSelection}
-                  onContext={(point, target) => setMenu({ ...point, target })}
-                  onLead={(id, lead) => updateGcd(id, { lead })}
-                  onPrepullLead={(id, lead) => updatePrepull(id, { lead })}
-                  onReorder={reorder}
-                  dragAction={dragAction}
-                  onInsert={insertAction}
-                />
+          <div className="stage-viewport" ref={viewportRef}>
+            <div className="stage-scroll" ref={stageScrollRef} onClick={event => {
+              if (event.button === 0 && event.target instanceof Element && !event.target.closest("button, input")) setSelection(null);
+            }}>
+              <div className="stage-zoom-frame" ref={zoomFrame} style={{ width: cardSize.width * viewZoom, height: cardSize.height * viewZoom }}>
+                <div className="stage-zoom-content" style={{ transform: "scale(" + viewZoom + ")" }}>
+                  <Timeline
+                    project={{ ...project, spellGcd }}
+                    plans={plan.gcds}
+                    prepulls={plan.prepulls}
+                    buffs={plan.buffs}
+                    selection={selection}
+                    altTarget={altTarget}
+                    pxPerSec={pxPerSec}
+                    cardRef={cardRef}
+                    onSelect={setSelection}
+                    onContext={(point, target) => setMenu({ ...point, target })}
+                    onReorder={reorder}
+                    dragAction={dragAction}
+                    onInsert={insertAction}
+                  />
+                </div>
               </div>
             </div>
+            {selection && selectedAction && adjustment && (
+              <SkillTimingEditor key={selection.id} slotId={selection.id} skillName={displayName(selectedAction, project.lang)}
+                adjustment={adjustment} scroller={stageScrollRef} zoom={viewZoom} onChange={changeTiming} onDismiss={() => setSelection(null)} />
+            )}
           </div>
           <Inspector
             project={{ ...project, spellGcd }}
@@ -917,26 +909,6 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
         </main>
       </div>
       {toast && <div className="toast">{toast}</div>}
-      {exportDialogOpen && (
-        <div className="export-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setExportDialogOpen(false); }}>
-          <form className="export-dialog" onSubmit={(event) => { event.preventDefault(); void exportPng(); }}>
-            <h2>导出图片</h2>
-            <label htmlFor="export-name">图片名称</label>
-            <input
-              id="export-name"
-              autoFocus
-              value={exportName}
-              onChange={(event) => setExportName(event.target.value)}
-              onKeyDown={(event) => { if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault(); }}
-            />
-            <p>{window.timelineDesktop ? "接下来会打开系统另存为窗口，可选择保存位置。" : "图片将保存到浏览器下载文件夹。"}</p>
-            <div className="export-actions">
-              <button type="button" onClick={() => setExportDialogOpen(false)}>取消</button>
-              <button type="submit" className="primary">继续到保存窗口</button>
-            </div>
-          </form>
-        </div>
-      )}
       {menu && (
         <div className="ctx" style={{ left: menu.x, top: menu.y }} onMouseDown={(event) => event.stopPropagation()}>
           <button
@@ -1009,21 +981,6 @@ function Inspector({
           {action.en === "Army's Paeon" && <RepertoireInput key={prepull.entry.id} value={prepull.entry.repertoire}
             onChange={repertoire => onPrepullAbility(prepull.entry.id, { repertoire })} />}
           <label className="field">
-            使用时间
-            <input
-              type="number"
-              step={0.05}
-              min={-30}
-              max={0}
-              value={round2(prepull.time)}
-              onChange={(event) => {
-                const n = Number(event.target.value);
-                if (!Number.isFinite(n)) return;
-                onPrepullAbility(prepull.entry.id, { lead: clamp(n <= 0 ? -n : n, 0, 30) });
-              }}
-            />
-          </label>
-          <label className="field">
             强化线
             <input
               type="number"
@@ -1066,7 +1023,7 @@ function Inspector({
             ? `${fmtTime(weave.time)}s ${action.pet ? "召唤兽行动" : "按下，硬直 " + fmtTime(weave.lock) + "s"}。`
             : cast > 0
             ? `咏唱 ${fmtTime(cast)}s，这一段 GCD 实际间隔 ${fmtTime(plan.span)}s。咏唱时不能插能力技，结束后还剩 ${fmtTime(free)}s，最多 ${slots} 个。`
-            : `即时 GCD，间隔 ${fmtTime(plan.span)}s。最多 ${slots} 个能力技。已插入 ${plan.weaves.length} 个。`}
+            : `${fmtTime(plan.time)}s 释放，即时 GCD，间隔 ${fmtTime(plan.span)}s。最多 ${slots} 个能力技。已插入 ${plan.weaves.length} 个。`}
         </p>
         {plan.baseCast - cast > 0.05 && isGcd(action) && (
           <p>
@@ -1077,8 +1034,6 @@ function Inspector({
         {plan.clip > 0.02 && isGcd(action) && <p className="warn">后续 GCD 后移 {fmtTime(plan.clip)}s。</p>}
       </div>
       <div className="inspector-actions">
-        {weave && <WeavePosition key={weave.id} plan={plan} weave={weave}
-          onChange={offset => onWeave(entry.id, weave.id, { offset })} />}
         {weave && action.en === "Army's Paeon" && <RepertoireInput key={weave.id} value={entry.weaves.find(w => w.id === weave.id)?.repertoire}
           onChange={repertoire => onWeave(entry.id, weave.id, { repertoire })} />}
         {isGcd(action) && action.cast > 0 && (
@@ -1092,28 +1047,6 @@ function Inspector({
             <input type="checkbox" checked={entry.prepull} onChange={(event) => onPrepull(entry.id, event.target.checked)} />
             开怪前
           </label>
-        )}
-        {isGcd(action) && entry.prepull && (
-          <label className="field">
-            开怪前开始
-            <input
-              type="number"
-              step={0.05}
-              min={-15}
-              max={0}
-              value={round2(plan.time)}
-              onChange={(event) => {
-                const n = Number(event.target.value);
-                if (!Number.isFinite(n)) return;
-                onGcd(entry.id, { lead: clamp(n <= 0 ? -n : n, 0, 15), prepull: true });
-              }}
-            />
-          </label>
-        )}
-        {isGcd(action) && entry.prepull && (
-          <button type="button" onClick={() => onGcd(entry.id, { lead: null })}>
-            按咏唱对齐
-          </button>
         )}
         <label className="field">
           强化线
@@ -1154,33 +1087,6 @@ function insertWeave(entries: GcdEntry[], parentId: string, weave: WeaveEntry, b
     weaves.splice(index < 0 ? weaves.length : index, 0, weave);
     return { ...entry, weaves };
   });
-}
-
-function WeavePosition({ plan, weave, onChange }: { plan: GcdPlan; weave: WeavePlan; onChange: (n: number | undefined) => void }) {
-  const i = plan.weaves.indexOf(weave);
-  const { min, max } = weave.action.pet ? { min: 0, max: round2(plan.weaveEnd - plan.time - WEAVE_MARGIN) }
-    : weaveRange(plan, plan.weaves[i - 1], plan.weaves[i + 1], weave.lock);
-  const current = round2(weave.time - plan.time);
-  const [text, setText] = useState(current.toFixed(2));
-  useEffect(() => setText(current.toFixed(2)), [current]);
-  function commitTime() {
-    const n = text.trim() ? Number(text) : NaN;
-    const next = Number.isFinite(n) ? round2(clamp(n, min, max)) : current;
-    setText(next.toFixed(2));
-    if (max >= min && next !== current) onChange(next);
-  }
-  return <div className="weave-adjust">
-    <label className="field">GCD 后（秒）
-      <input type="number" step="0.01" min={min} max={max} value={text} disabled={max < min}
-        onChange={e => setText(e.target.value)} onBlur={commitTime}
-        onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }} />
-    </label>
-    <button type="button" aria-label="提前 0.01 秒" disabled={current <= min || max < min}
-      onClick={() => onChange(round2(Math.max(min, current - 0.01)))}>−0.01</button>
-    <button type="button" aria-label="推迟 0.01 秒" disabled={current >= max || max < min}
-      onClick={() => onChange(round2(Math.min(max, current + 0.01)))}>+0.01</button>
-    <button type="button" onClick={() => onChange(undefined)}>{weave.action.pet ? "自动位置" : "恢复居中"}</button>
-  </div>;
 }
 
 function RepertoireInput({ value, onChange }: { value?: number[]; onChange: (gains: number[]) => void }) {
@@ -1229,12 +1135,4 @@ function defaultPrepullLead(existing: PrepullAbility[], lock: number, actions: M
     end = hit.start;
   }
   return clamp(round2(lock - end), 0, 30);
-}
-
-function safeOpener(): GcdEntry[] {
-  try {
-    return paladinOpener();
-  } catch {
-    return [];
-  }
 }

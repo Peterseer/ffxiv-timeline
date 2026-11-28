@@ -1,6 +1,6 @@
 {
   "name": "ffxiv-timeline",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "FF14 技能循环时间轴",
   "private": true,
   "type": "module",

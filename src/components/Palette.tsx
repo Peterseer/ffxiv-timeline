@@ -56,7 +56,7 @@ export function Palette({ project, actions, recent, jobsCollapsed, altArmed, onP
   const grouped = groupJobs();
 
   return (
-    <aside className="palette">
+    <aside className="palette" id="skill-palette">
       <button type="button" className="jobs-toggle" onClick={onToggleJobs}>
         <img src={jobIcon(job.id)} alt="" width={22} height={22} />
         <span>{project.lang === "cn" ? job.cn : job.en}</span>

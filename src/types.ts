@@ -73,6 +73,8 @@ export type GcdEntry = {
   prepull: boolean;
   /** null 表示用咏唱时间，让读条在开怪瞬间结束 */
   lead: number | null;
+  /** 第一发开怪后即时战技在可用时刻基础上再延后多少秒。 */
+  pullDelay?: number;
   instant: boolean;
   /** 同一个格子里的其他选项，显示时用斜线隔开 */
   alts?: string[];
@@ -83,6 +85,9 @@ export type GcdEntry = {
 export type Project = {
   id: string;
   title: string;
+  createdAt: number | null;
+  updatedAt: number | null;
+  favorite: boolean;
   jobId: string;
   level: number;
   patch: string;
@@ -107,5 +112,6 @@ export type SlotRef = Exclude<Selection, null>;
 /** 从技能列表拖进时间轴时的落点。 */
 export type InsertTarget =
   | { kind: "gcd-place"; beforeId: string | null; prepull: boolean }
+  | { kind: "pull-delay"; id: string; seconds: number }
   | { kind: "weave"; parentId: string; beforeWeaveId: string | null; slot: number; offset?: number }
   | { kind: "prepull-ability"; lead: number };

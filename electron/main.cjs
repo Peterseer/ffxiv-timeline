@@ -89,13 +89,6 @@ function createWindow() {
           await Promise.all([...document.images].map(image => image.decode().catch(() => {})));
           document.querySelector(".stage-tools .primary").click();
         })()`);
-        await win.webContents.executeJavaScript(
-          "new Promise(resolve => requestAnimationFrame(() => { const input = document.querySelector(\".export-dialog input\"); input.focus(); input.select(); resolve(); }))"
-        );
-        await win.webContents.insertText("中文重命名测试");
-        await win.webContents.executeJavaScript(
-          "new Promise(resolve => requestAnimationFrame(() => { document.querySelector(\".export-dialog button.primary\").click(); resolve(); }))"
-        );
         let tries = 0;
         const timer = setInterval(() => {
           if (fs.existsSync(file) && fs.statSync(file).size > 1000) { clearInterval(timer); app.exit(0); }
@@ -136,31 +129,40 @@ function pngDirectory() {
     : app.getPath("pictures");
 }
 
-async function choosePngPath(filename) {
-  const folder = await fs.promises.mkdtemp(path.join(app.getPath("temp"), "ff14-save-dialog-"));
-  try {
-    await fs.promises.writeFile(path.join(folder, "request.json"), JSON.stringify({
-      defaultPath: path.join(pngDirectory(), filename),
-    }));
-    const args = app.isPackaged ? [] : [app.getAppPath()];
-    const child = spawn(process.execPath, args, {
-      env: { ...process.env, FF14_TIMELINE_DIALOG_HELPER: folder },
-      stdio: "ignore",
+async function choosePngPath(win, filename) {
+  const directory = pngDirectory();
+  if (process.env.FF14_TIMELINE_EXPORT_SMOKE === "1") return path.join(directory, "中文重命名测试.png");
+  if (process.platform !== "win32") {
+    const result = await dialog.showSaveDialog(win, {
+      title: "保存时间轴图片", defaultPath: path.join(directory, filename), filters: [{ name: "PNG 图片", extensions: ["png"] }],
     });
-    await new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code) => code === 0 ? resolve() : reject(new Error("SAVE_DIALOG_FAILED")));
-    });
-    const result = JSON.parse(await fs.promises.readFile(path.join(folder, "result.json"), "utf8"));
-    if (result.canceled) return null;
-    if (typeof result.filePath !== "string" || !result.filePath) throw new Error("SAVE_DIALOG_FAILED");
-    return result.filePath;
-  } finally {
-    await fs.promises.rm(folder, { recursive: true, force: true });
+    return result.canceled ? null : result.filePath;
   }
+  const handle = win.getNativeWindowHandle();
+  const owner = (handle.length === 8 ? handle.readBigUInt64LE() : handle.readUInt32LE()).toString();
+  const script = await fs.promises.readFile(path.join(__dirname, "windows-save.ps1"), "utf8");
+  const powershell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return new Promise((resolve, reject) => {
+    const child = spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-Command", script], {
+      windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, FF14_PNG_SAVE_REQUEST: JSON.stringify({ owner, directory, filename }) },
+    });
+    const closePicker = () => child.kill();
+    win.once("closed", closePicker);
+    let output = "", diagnostic = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { diagnostic += chunk; });
+    child.once("error", reject);
+    child.once("close", code => {
+      win.removeListener("closed", closePicker);
+      if (code === 0) resolve(output || null);
+      else reject(new Error("SAVE_DIALOG_FAILED " + diagnostic.trim()));
+    });
+  });
 }
 
 const savedPngPaths = new Set();
+const pendingPngPaths = new WeakMap();
 
 ipcMain.handle("timeline:legacy-drafts", async event => {
   if (event.senderFrame !== event.sender.mainFrame || !event.senderFrame.url.startsWith(APP_URL)) return [];
@@ -168,20 +170,26 @@ ipcMain.handle("timeline:legacy-drafts", async event => {
   return legacyTimelines(app.getPath("sessionData"), app.getPath("temp"));
 });
 
-ipcMain.handle("timeline:save-png", async (event, filename, bytes) => {
+ipcMain.handle("timeline:choose-png", async (event, filename) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (!win || !(bytes instanceof ArrayBuffer)) throw new Error("Invalid PNG request");
+  if (!win || event.senderFrame !== event.sender.mainFrame || !event.senderFrame.url.startsWith(APP_URL)) throw new Error("Invalid PNG request");
+  pendingPngPaths.delete(event.sender);
   const base = path.win32.basename(String(filename))
     .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
     .replace(/\.png$/i, "")
     .replace(/[. ]+$/g, "")
     .trim()
     .slice(0, 120) || "时间轴";
-  const filePath = await choosePngPath(base + ".png");
-  if (!filePath) return null;
+  const filePath = await choosePngPath(win, base + ".png");
+  if (filePath) pendingPngPaths.set(event.sender, filePath);
+  return filePath;
+});
+
+ipcMain.handle("timeline:save-png", async (event, filePath, bytes) => {
+  if (!filePath || pendingPngPaths.get(event.sender) !== filePath || !(bytes instanceof ArrayBuffer)) throw new Error("Invalid PNG request");
+  pendingPngPaths.delete(event.sender);
   await fs.promises.writeFile(filePath, Buffer.from(bytes));
   savedPngPaths.add(path.resolve(filePath));
-  return filePath;
 });
 
 ipcMain.handle("timeline:reveal-png", async (_event, filePath) => {
@@ -189,27 +197,6 @@ ipcMain.handle("timeline:reveal-png", async (_event, filePath) => {
   if (!savedPngPaths.has(absolute)) throw new Error("Invalid PNG path");
   shell.showItemInFolder(absolute);
 });
-if (process.env.FF14_TIMELINE_DIALOG_HELPER) {
-  const folder = process.env.FF14_TIMELINE_DIALOG_HELPER;
-  app.setPath("userData", path.join(folder, "profile"));
-  app.whenReady().then(async () => {
-    try {
-      const request = JSON.parse(await fs.promises.readFile(path.join(folder, "request.json"), "utf8"));
-      const result = process.env.FF14_TIMELINE_EXPORT_SMOKE === "1"
-        ? { canceled: false, filePath: request.defaultPath }
-        : await dialog.showSaveDialog({
-            title: "保存时间轴图片",
-            defaultPath: request.defaultPath,
-            filters: [{ name: "PNG 图片", extensions: ["png"] }],
-          });
-      await fs.promises.writeFile(path.join(folder, "result.json"), JSON.stringify(result));
-      app.exit(0);
-    } catch (error) {
-      console.error("Save dialog failed", error);
-      app.exit(1);
-    }
-  });
-} else {
 if (process.env.FF14_TIMELINE_EXPORT_SMOKE === "1") {
   app.setPath("userData", path.join(app.getPath("temp"), "ff14-timeline-export-smoke-profile"));
 }
@@ -238,6 +225,4 @@ if (!gotLock) {
   app.on("window-all-closed", () => {
     app.quit();
   });
-}
-
 }

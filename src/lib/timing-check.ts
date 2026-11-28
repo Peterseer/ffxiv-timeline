@@ -1,7 +1,7 @@
 import { castLength, gcdInterval, planTimeline, visualTimeScale, weaveSlotCenter, weaveSlots, weaveDrop, weaveRange } from "./timing.ts";
 import type { Action, GcdEntry } from "../types";
 import { actionMap, actionsForJob } from "./actions";
-import { normalizeProject } from "./storage";
+import { libraryFile, mergeLibrary, normalizeProject } from "./storage";
 
 function assert(cond: boolean, message: string) {
   if (!cond) throw new Error(message);
@@ -305,6 +305,21 @@ const brdPlan = run("bard", [
 assert(brdPlan.gcds[1].span === 2.4 && brdPlan.gcds[3].span === 2.1 && brdPlan.gcds[4].span === 2.2, "Repertoire and four-stack Army's Muse");
 
 const fastBlade = "paladin-job-01";
+const delayed = run("paladin", [
+  { ...gcd("opener", fastBlade, [placed("potion", "item-str", 1)]), pullDelay: 0.18 },
+  { ...gcd("second", fastBlade), pullDelay: 0.9 },
+]);
+assert(delayed.gcds[0].canDelayPull && !delayed.gcds[1].canDelayPull, "only the first post-pull weaponskill can be nudged");
+assert(delayed.gcds[0].time === 0.18 && delayed.gcds[1].time === 2.68, "opener nudge moves the rotation once");
+assert(delayed.gcds[0].weaves[0].time === 1.18 && delayed.buffs[0].start === 1.88, "weaves and their effects follow the opener");
+const castOpener = run("paladin", [{ ...gcd("casting", "paladin-job-23"), pullDelay: 0.6 }]);
+assert(!castOpener.gcds[0].canDelayPull && castOpener.gcds[0].time === 0, "a stored weaponskill nudge does not delay a spell");
+const afterPrecast = run("paladin", [
+  { ...gcd("precast", "paladin-job-23"), prepull: true, lead: 1.75 },
+  { ...gcd("opener", fastBlade), pullDelay: 0.1 },
+]);
+assert(afterPrecast.gcds[0].time === -1.75 && afterPrecast.gcds[0].weaveEnd === 0.85 && afterPrecast.gcds[1].time === 0.85,
+  "precast remains fixed and the first weaponskill can move after its recast");
 const late = run("paladin", [
   gcd("g", fastBlade, [placed("a", "item-str", 7)]),
   gcd("next", fastBlade, [placed("b", "item-dex", 0)]),
@@ -327,6 +342,13 @@ const legacy = normalizeProject({
   prepulls: [{ ...placed("b", "ninja-job-10"), lead: 1.5 }],
 })!;
 assert(legacy.entries.map(e => e.id).join(",") === "b,g,a" && !legacy.prepulls.length, "migrate old mudra and prepull Ninjutsu");
+assert(legacy.createdAt === null && legacy.updatedAt === null && !legacy.favorite, "an undated legacy project stays undated");
+const dated = { ...legacy, createdAt: 1000, updatedAt: 2000, favorite: true };
+const exported = JSON.parse(JSON.stringify(libraryFile([dated])));
+const imported = mergeLibrary([], exported.timelines).library[0];
+assert(imported.createdAt === 1000 && imported.updatedAt === 2000 && imported.favorite, "library export preserves dates and favorites");
+const replaced = mergeLibrary([dated], [{ id: dated.id, title: "旧文件", jobId: dated.jobId, entries: [] }]).library[0];
+assert(replaced.title === "旧文件" && replaced.createdAt === dated.createdAt && replaced.favorite, "reimporting old content keeps known library metadata");
 console.log("timing ok", {
   prepull: plan.gcds[0].time,
   slots: plan.gcds[0].slots,

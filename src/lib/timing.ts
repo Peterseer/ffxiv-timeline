@@ -86,6 +86,7 @@ export type GcdPlan = {
   action: Action;
   faces: Action[];
   index: number;
+  canDelayPull: boolean;
   time: number;
   span: number;
   /** 缩短之后实际用来排轴的咏唱 */
@@ -239,11 +240,15 @@ function simulateCasts(
     speed.ability(item.action, round2(item.time + item.lock), item.entry);
   }
   const gcds: GcdPlan[] = [], casts: number[] = [], spans: number[] = [];
+  const opener = drafts[prefix];
+  const adjustableOpener = opener?.action.category === "weaponskill" && opener.baseCast === 0;
+  const pullDelay = adjustableOpener ? Math.max(0, opener.entry.pullDelay ?? 0) : 0;
   let cursor = 0, pullIndex = 0;
   let abilityReady = -Infinity;
   for (let draftIndex = 0; draftIndex < drafts.length; draftIndex++) {
     const { entry, action, baseCast, span: baseSpan } = drafts[draftIndex];
-    const time = round2(draftIndex < prefix ? preTimes[draftIndex] : Math.max(0, cursor));
+    const canDelayPull = draftIndex === prefix && adjustableOpener;
+    const time = round2(draftIndex < prefix ? preTimes[draftIndex] : Math.max(0, cursor) + (canDelayPull ? pullDelay : 0));
     const haste = speed.at(action, time);
     const { cast, span } = timedGcd(action, entry, time, hasteTime(baseCast, haste), hasteTime(baseSpan, haste), windows);
     casts.push(cast); spans.push(span);
@@ -251,7 +256,7 @@ function simulateCasts(
     const windowStart = Math.max(castEnd, abilityReady);
     const naturalEnd = round2(time + span);
     speed.gcd(action, entry.id, time, castEnd);
-    const weaveEnd = round2(preTimes[draftIndex + 1] ?? (draftIndex === prefix - 1 && draftIndex + 1 < drafts.length ? Math.max(0, naturalEnd) : naturalEnd));
+    const weaveEnd = round2(preTimes[draftIndex + 1] ?? (draftIndex === prefix - 1 && opener ? Math.max(0, naturalEnd) + pullDelay : naturalEnd));
     const slots = action.fixedGcd === 0.5 ? 0 : weaveSlots(weaveEnd - windowStart, weaveLock);
     const latest = round2(weaveEnd - WEAVE_MARGIN);
     let previousEnd = windowStart;
@@ -301,7 +306,7 @@ function simulateCasts(
     cursor = Math.max(cursor, windowEnd);
     const index = time < -0.01 ? 0 : ++pullIndex;
     gcds.push({
-      entry, action, faces: facesOf(actions, action, entry.alts), index,
+      entry, action, faces: facesOf(actions, action, entry.alts), index, canDelayPull,
       time, span, cast, baseCast, windowStart, windowEnd, weaveEnd, slots, weaves, pets, clip,
     });
   }

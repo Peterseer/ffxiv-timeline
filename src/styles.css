@@ -286,14 +286,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .stage-tools .view-zoom button { min-width: 25px; padding: 2px 5px; color: #eef4ff; }
 .stage-tools .view-zoom button:disabled { opacity: 0.4; cursor: default; }
 .stage-tools .view-zoom-value { min-width: 50px; font-variant-numeric: tabular-nums; }
-.stage-zoom-frame { position: relative; flex: none; overflow: clip; }
-.stage-zoom-content {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: max-content;
-  transform-origin: top left;
-}
+.stage-zoom-frame { position: relative; width: max-content; }
+.stage-zoom-content { width: max-content; }
+.export-surface { position: fixed; top: 0; left: 100%; width: max-content; pointer-events: none; }
 
 .skill-timing-editor {
   position: absolute; z-index: 8; visibility: hidden; width: 224px; max-width: calc(100% - 10px);
@@ -370,6 +365,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .card-meta { display: flex; align-items: center; gap: 20px; margin-top: 12px; font-size: 34px; }
 .card-rule { height: 2px; background: #747478; flex: 1; min-width: 50px; }
 .canvas { position: relative; }
+.timeline-tracks { position: absolute; left: 0; width: 100%; }
 .stage-scroll.is-panning,
 .stage-scroll.is-panning * { cursor: grabbing !important; user-select: none; }
 .gcd-bar {
@@ -449,7 +445,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 }
 .gcd-name { margin-top: 6px; color: #c9c9ce; font-size: 22px; font-weight: 500; }
 .gcd-index { color: #707075; font-size: 20px; font-weight: 400; margin-top: 42px; }
-.ogcd-hit { bottom: calc(100% - 297px); gap: 5px; width: max-content; max-width: 170px; min-width: 78px; }
+.ogcd-hit { bottom: calc(100% - 297px); gap: 5px; width: max-content; max-width: 170px; }
 .ogcd-name {
   font-size: 20px;
   font-weight: 400;
@@ -464,8 +460,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
   flex: none;
   line-height: 0;
 }
-.ogcd-hit.is-raised { bottom: calc(100% - 155px); }
-.ogcd-hit.pet-hit { bottom: calc(100% - 210px); gap: 3px; }
+.ogcd-hit.pet-hit { gap: 3px; max-width: 90px; }
 .pet-hit .ogcd-name { font-size: 15px; }
 .alt-face {
   position: relative;

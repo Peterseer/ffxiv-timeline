@@ -7,7 +7,8 @@ import { TimelineLibrary } from "./components/TimelineLibrary";
 import { ResizableSkillPanel } from "./components/ResizableSkillPanel";
 import { SkillTimingEditor, timingAdjustment } from "./components/SkillTimingEditor";
 import { useTimelineZoom } from "./components/useTimelineZoom";
-import { actionMap, actionsForJob, buffLabel, displayName, jobById } from "./lib/actions";
+import { actionMap, actionsForJob, buffLabel, displayName, jobById, petName } from "./lib/actions";
+import { chargedCasts } from "./lib/buffs";
 import {
   downloadJson,
   libraryFile,
@@ -57,8 +58,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   const [saveFailed, setSaveFailed] = useState(false);
   const [selection, setSelection] = useState<Selection>(null);
   const pxPerSec = 118;
-  const { zoom: viewZoom, zoomTo, viewportRef, scroller: stageScrollRef, frame: zoomFrame } = useTimelineZoom();
-  const [cardSize, setCardSize] = useState({ width: 720, height: 620 });
+  const { zoom: viewZoom, zoomTo, viewportRef, scroller: stageScrollRef, frame: zoomFrame, layoutRef } = useTimelineZoom();
   const [prepullArm, setPrepullArm] = useState(false);
   const [toast, setToast] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -71,6 +71,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   const [menu, setMenu] = useState<{ x: number; y: number; target: SlotRef } | null>(null);
   const history = useRef<HistorySnap[]>([]);
   const cardRef = useRef<HTMLDivElement>(null);
+  const exportCardRef = useRef<HTMLDivElement>(null);
   const toastTimer = useRef(0);
   const oneFileRef = useRef<HTMLInputElement>(null);
   const libraryFileRef = useRef<HTMLInputElement>(null);
@@ -92,20 +93,6 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
       ),
     [project.entries, project.prepulls, byId, project.weaponGcd, spellGcd, project.weaveLock, project.lang, project.level],
   );
-
-  useLayoutEffect(() => {
-    const node = cardRef.current;
-    if (!node) return;
-    const measure = () => {
-      const width = node.offsetWidth;
-      const height = node.offsetHeight;
-      setCardSize((previous) => previous.width === width && previous.height === height ? previous : { width, height });
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
 
   useLayoutEffect(() => {
     try {
@@ -633,8 +620,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
   }
 
   async function exportPng() {
-    const node = cardRef.current;
-    if (!node || exportInProgress.current) return;
+    if (exportInProgress.current) return;
     exportInProgress.current = true;
     const name = project.title.trim().replace(/\.png$/i, "") || "时间轴";
     const filename = name.replace(/[\\/:*?"<>|]/g, "_") + ".png";
@@ -644,8 +630,9 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
       const desktop = window.timelineDesktop;
       const filePath = desktop ? await desktop.choosePng(filename) : null;
       if (desktop && !filePath) return;
-      node.classList.add("exporting");
       await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+      const node = exportCardRef.current;
+      if (!node) throw new Error("无法生成时间轴");
       const width = node.scrollWidth;
       const height = node.scrollHeight;
       const pixelRatio = Math.min(2, 8192 / Math.max(width, height), Math.sqrt(12000000 / (width * height)));
@@ -677,7 +664,6 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
         ? "系统保存窗口未能完成，请重新导出。"
         : "导出失败，请缩小时间轴或检查保存位置后重试。");
     } finally {
-      node.classList.remove("exporting");
       exportInProgress.current = false;
       setExporting(false);
     }
@@ -706,6 +692,12 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
       else if (selectedPlan.canDelayPull) updateGcd(id, { pullDelay: seconds });
     }
   }
+
+  const timelineProps = {
+    project: { ...project, spellGcd }, plans: plan.gcds, prepulls: plan.prepulls, buffs: plan.buffs, pxPerSec,
+    onSelect: setSelection, onReorder: reorder, onInsert: insertAction,
+    onContext: (point: { x: number; y: number }, target: SlotRef) => setMenu({ ...point, target }),
+  };
 
   return (
     <div className="app">
@@ -842,9 +834,7 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
               <button type="button" className="view-zoom-value" title="恢复 100% 视图" onClick={() => zoomTo(1)}>{Math.round(viewZoom * 100)}%</button>
               <button type="button" title="将整条时间轴适应当前窗口" onClick={() => {
                 const scroller = stageScrollRef.current;
-                if (!scroller) return;
-                const ratio = Math.min((scroller.clientWidth - 36) / cardSize.width, (scroller.clientHeight - 36) / cardSize.height);
-                zoomTo(Math.floor(ratio * 100) / 100);
+                if (scroller && layoutRef.current) zoomTo(layoutRef.current.fit(scroller.clientWidth - 36, scroller.clientHeight - 36));
               }}>适应</button>
 
             </div>
@@ -867,23 +857,10 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
             <div className="stage-scroll" ref={stageScrollRef} onClick={event => {
               if (event.button === 0 && event.target instanceof Element && !event.target.closest("button, input")) setSelection(null);
             }}>
-              <div className="stage-zoom-frame" ref={zoomFrame} style={{ width: cardSize.width * viewZoom, height: cardSize.height * viewZoom }}>
-                <div className="stage-zoom-content" style={{ transform: "scale(" + viewZoom + ")" }}>
-                  <Timeline
-                    project={{ ...project, spellGcd }}
-                    plans={plan.gcds}
-                    prepulls={plan.prepulls}
-                    buffs={plan.buffs}
-                    selection={selection}
-                    altTarget={altTarget}
-                    pxPerSec={pxPerSec}
-                    cardRef={cardRef}
-                    onSelect={setSelection}
-                    onContext={(point, target) => setMenu({ ...point, target })}
-                    onReorder={reorder}
-                    dragAction={dragAction}
-                    onInsert={insertAction}
-                  />
+              <div className="stage-zoom-frame" ref={zoomFrame}>
+                <div className="stage-zoom-content" style={{ zoom: viewZoom }}>
+                  <Timeline {...timelineProps} cardRef={cardRef} viewRef={layoutRef} zoom={viewZoom}
+                    selection={selection} altTarget={altTarget} dragAction={dragAction} />
                 </div>
               </div>
             </div>
@@ -908,6 +885,9 @@ export function App({ migrationFailed = false }: { migrationFailed?: boolean }) 
           />
         </main>
       </div>
+      {exporting && <div className="export-surface" inert aria-hidden="true">
+        <Timeline {...timelineProps} cardRef={exportCardRef} forExport selection={null} altTarget={null} dragAction={null} />
+      </div>}
       {toast && <div className="toast">{toast}</div>}
       {menu && (
         <div className="ctx" style={{ left: menu.x, top: menu.y }} onMouseDown={(event) => event.stopPropagation()}>
@@ -967,7 +947,7 @@ function Inspector({
   onPrepull: (id: string, prepull: boolean) => void;
 }) {
   if (prepull && action) {
-    const ready = round2(prepull.time + prepull.lock);
+    const ready = chargedCasts[action.en] ? prepull.time : round2(prepull.time + prepull.lock);
     const autoBuff = action.buff?.duration ?? 0;
     return (
       <footer className="inspector">
@@ -1020,7 +1000,7 @@ function Inspector({
         <strong>{name}</strong>
         <p>
           {weave
-            ? `${fmtTime(weave.time)}s ${action.pet ? "召唤兽行动" : "按下，硬直 " + fmtTime(weave.lock) + "s"}。`
+            ? `${fmtTime(weave.time)}s ${action.pet ? petName(action) + "行动" : "按下，硬直 " + fmtTime(weave.lock) + "s"}。`
             : cast > 0
             ? `咏唱 ${fmtTime(cast)}s，这一段 GCD 实际间隔 ${fmtTime(plan.span)}s。咏唱时不能插能力技，结束后还剩 ${fmtTime(free)}s，最多 ${slots} 个。`
             : `${fmtTime(plan.time)}s 释放，即时 GCD，间隔 ${fmtTime(plan.span)}s。最多 ${slots} 个能力技。已插入 ${plan.weaves.length} 个。`}

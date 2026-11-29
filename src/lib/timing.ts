@@ -1,5 +1,6 @@
 import type { Action, GcdEntry, PrepullAbility, WeaveEntry } from "../types";
-import { castSpeedEffect } from "./buffs";
+import { castSpeedEffect, chargedCasts } from "./buffs";
+import type { ChargedCast } from "./buffs";
 import { hasteTime, JobSpeed, passiveHaste } from "./haste";
 
 const EPS = 1e-4;
@@ -16,7 +17,8 @@ export function fmtTime(n: number) {
 }
 
 export function isGcd(action: Action) {
-  return !action.pet && (action.fixedGcd != null || action.category === "weaponskill" || action.category === "spell");
+  return !action.pet && (action.category === "weaponskill" || action.category === "spell"
+    || action.fixedGcd != null || action.usesWeaponskillGcd === true);
 }
 
 /**
@@ -62,7 +64,7 @@ const GCD_RECAST_CEILING = 10;
 export function gcdInterval(action: Action, weaponGcd: number, spellGcd: number, level = 100) {
   if (action.fixedGcd != null) return action.fixedGcd;
   const speed = action.category === "spell" ? spellGcd : weaponGcd;
-  const recast = action.recast > 0 && action.recast <= GCD_RECAST_CEILING ? action.recast : 2.5;
+  const recast = !action.usesWeaponskillGcd && action.recast > 0 && action.recast <= GCD_RECAST_CEILING ? action.recast : 2.5;
   return hasteTime(round2(recast * speed / 2.5), passiveHaste(action.jobId, level));
 }
 
@@ -149,7 +151,7 @@ function placePrepulls(drafts: { entry: GcdEntry; span: number }[], casts: numbe
 }
 
 type TimingWindow = {
-  kind: "fixed" | "percent" | "instant" | "hyperphantasia";
+  kind: "fixed" | "percent" | "instant" | "hyperphantasia" | ChargedCast["name"];
   sourceId: string;
   start: number;
   end: number;
@@ -160,23 +162,29 @@ type TimingWindow = {
   consumedAt: number | null;
 };
 
-function timingWindow(action: Action, sourceId: string, start: number, override: number | null): TimingWindow | null {
-  if (override === 0) return null;
+function timingWindow(action: Action, sourceId: string, press: number, lock: number, override: number | null): TimingWindow | null {
+  const charged = chargedCasts[action.en];
+  if (override === 0 && !charged) return null;
+  const start = charged ? press : round2(press + lock);
   const fixed = castSpeedEffect(action.descriptionCn);
   let kind: TimingWindow["kind"];
   let duration: number;
   let cut = 0, factor = 1, stacks: number | null = null;
-  switch (action.cn) {
-    case "黑魔纹": kind = "percent"; duration = 20; factor = 0.85; break;
-    case "神速咏唱": kind = "percent"; duration = 15; factor = 0.8; break;
-    case "星空构想": kind = "hyperphantasia"; duration = 30; factor = 0.75; stacks = 5; break;
-    case "安魂祈祷":
-    case "绝对统治": kind = "instant"; duration = 30; stacks = 4; break;
-    default:
-      if (!fixed) return null;
-      kind = "fixed"; duration = fixed.duration; cut = fixed.cut;
+  if (charged) {
+    kind = charged.name; duration = charged.duration; stacks = charged.stacks;
+  } else {
+    switch (action.cn) {
+      case "黑魔纹": kind = "percent"; duration = 20; factor = 0.85; break;
+      case "神速咏唱": kind = "percent"; duration = 15; factor = 0.8; break;
+      case "星空构想": kind = "hyperphantasia"; duration = 30; factor = 0.75; stacks = 5; break;
+      case "安魂祈祷":
+      case "绝对统治": kind = "instant"; duration = 30; stacks = 4; break;
+      default:
+        if (!fixed) return null;
+        kind = "fixed"; duration = fixed.duration; cut = fixed.cut;
+    }
   }
-  duration = override ?? duration;
+  if (override != null && override > 0) duration = override;
   if (duration <= 0) return null;
   const end = round2(start + duration);
   return {
@@ -186,27 +194,36 @@ function timingWindow(action: Action, sourceId: string, start: number, override:
   };
 }
 
-function activateWindow(windows: TimingWindow[], action: Action, sourceId: string, start: number, override: number | null) {
-  const window = timingWindow(action, sourceId, start, override);
+function activateWindow(windows: TimingWindow[], action: Action, sourceId: string, press: number, lock: number, override: number | null) {
+  const window = timingWindow(action, sourceId, press, lock, override);
   if (!window) return;
   for (const previous of windows) {
-    if (previous.kind === window.kind && previous.activeUntil > window.start) {
-      previous.activeUntil = window.start;
-      previous.end = Math.min(previous.end, window.start);
-    }
+    if (previous.kind !== window.kind) continue;
+    const [earlier, later] = previous.start <= window.start ? [previous, window] : [window, previous];
+    earlier.activeUntil = Math.min(earlier.activeUntil, later.start);
+    earlier.end = Math.min(earlier.end, later.start);
   }
   windows.push(window);
 }
 
+const accelerationSpells = new Set(["Verthunder", "Verthunder III", "Veraero", "Veraero III", "Scatter", "Impact"]);
+
 function timedGcd(action: Action, entry: GcdEntry, time: number, baseCast: number, baseSpan: number, windows: TimingWindow[]) {
   let factor = 1, cut = 0, instant = false;
   const consuming: TimingWindow[] = [];
+  let nextCast: TimingWindow | undefined;
+  let priority = Infinity;
   if (action.category === "spell") {
     for (const window of windows) {
       if (time < window.start - EPS || time >= window.activeUntil - EPS || window.stacks === 0) continue;
       if (window.kind === "fixed") cut = Math.max(cut, window.cut);
       if (window.kind === "percent") factor *= window.factor;
       if (window.kind === "instant") { instant = true; consuming.push(window); }
+      const charged = chargedCasts[window.kind];
+      if (charged && charged.priority < priority && (window.kind !== "Acceleration" || accelerationSpells.has(action.en))) {
+        nextCast = window;
+        priority = charged.priority;
+      }
       if (window.kind === "hyperphantasia" && action.descriptionCn.includes("消耗1档绘灵幻景")) {
         consuming.push(window);
         // Instant paint spells spend a charge; only color spells and Star Prism gain speed.
@@ -214,7 +231,11 @@ function timedGcd(action: Action, entry: GcdEntry, time: number, baseCast: numbe
       }
     }
   }
-  const cast = instant || entry.instant ? 0 : round2(Math.max(0, baseCast * factor - cut));
+  let cast = instant || entry.instant ? 0 : round2(Math.max(0, baseCast * factor - cut));
+  if (cast > 0 && nextCast) {
+    cast = 0;
+    consuming.push(nextCast);
+  }
   const span = action.category === "spell" ? round2(baseSpan * factor) : baseSpan;
   const resolved = round2(time + cast);
   for (const window of consuming) {
@@ -236,7 +257,7 @@ function simulateCasts(
   const windows: TimingWindow[] = [];
   const speed = new JobSpeed(level);
   for (const item of [...prepullPlans].sort((left, right) => left.time - right.time)) {
-    activateWindow(windows, item.action, item.entry.id, item.time + item.lock, item.entry.buffSeconds);
+    activateWindow(windows, item.action, item.entry.id, item.time, item.lock, item.entry.buffSeconds);
     speed.ability(item.action, round2(item.time + item.lock), item.entry);
   }
   const gcds: GcdPlan[] = [], casts: number[] = [], spans: number[] = [];
@@ -286,9 +307,10 @@ function simulateCasts(
       }
       const wTime = round2(Math.max(previousEnd, desired));
       previousEnd = round2(wTime + lock);
-      const clips = exceedsSlots || wTime > latest + EPS;
-      // A manual press up to the 0.25s cutoff is legal. Its remaining lock still
-      // separates consecutive abilities, but does not move the GCD being planned.
+      const shortWindow = cast > 0 && naturalEnd - windowStart < lock - EPS;
+      const clips = exceedsSlots || wTime > latest + EPS || (shortWindow && previousEnd > naturalEnd + EPS);
+      // Keep the manual 0.25s cutoff. A cast tail shorter than one lock
+      // unavoidably delays the next GCD, even at its earliest legal press.
       if (clips) occupiedUntil = Math.max(occupiedUntil, previousEnd);
       const displaySlot = slots > 1 && players.length === 1 && weave.offset != null
         ? Math.min(slots - 1, Math.floor((wTime + lock / 2 - windowStart) / (weaveEnd - windowStart) * slots))
@@ -297,7 +319,7 @@ function simulateCasts(
         id: weave.id, action: wAction, faces: facesOf(actions, wAction, weave.alts),
         time: wTime, lock, slot: displaySlot, clips,
       });
-      activateWindow(windows, wAction, weave.id, previousEnd, weave.buffSeconds ?? null);
+      activateWindow(windows, wAction, weave.id, wTime, lock, weave.buffSeconds ?? null);
       speed.ability(wAction, previousEnd, weave);
     }
     if (weaves.length) abilityReady = previousEnd;
@@ -342,8 +364,8 @@ export function weaveSlotCenter(start: number, end: number, slots: number, slot:
 }
 
 export function weaveSlots(free: number, weaveLock: number) {
-  if (free <= EPS || weaveLock <= 0) return 0;
-  return Math.min(2, Math.floor((free + EPS) / weaveLock));
+  if (free + EPS < WEAVE_MARGIN || weaveLock <= 0) return 0;
+  return Math.max(1, Math.min(2, Math.floor((free + EPS) / weaveLock)));
 }
 
 function planPrepulls(prepulls: PrepullAbility[], actions: Map<string, Action>, weaveLock: number): PrepullPlan[] {
@@ -409,12 +431,13 @@ export function planTimeline(
     if (duration <= 0) return;
     const key = action.category === "item" ? "medicated" : action.id;
     const timed = windows.find((window) => window.sourceId === sourceId);
-    const endedByStacks = timed?.kind === "instant" && timed.consumedAt != null ? timed.consumedAt : null;
+    const castBuff = timed && (timed.kind === "instant" || chargedCasts[timed.kind]);
+    const startAt = castBuff ? timed.start : start;
     buffs.push({
       key,
       label: labelOf(action),
-      start: round2(start),
-      end: round2(endedByStacks == null ? start + duration : Math.min(start + duration, endedByStacks)),
+      start: round2(startAt),
+      end: round2(castBuff ? Math.min(timed.end, timed.consumedAt ?? timed.end) : startAt + duration),
       party: info?.party ?? false,
       color: takeColor(key),
       icon: action.category === "item" ? "icons/medicated.png" : action.icon,

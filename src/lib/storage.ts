@@ -1,5 +1,7 @@
-import type { GcdEntry, Lang, PrepullAbility, Project } from "../types";
+import type { GcdEntry, Lang, PrepullAbility, Project, WeaveEntry } from "../types";
+import { actionMap } from "./actions";
 import { repertoireGains } from "./haste";
+import { isGcd, planTimeline, round2 } from "./timing";
 
 const CURRENT_KEY = "ffxiv-timeline-v1";
 const LIBRARY_KEY = "ffxiv-timeline-library-v1";
@@ -115,32 +117,9 @@ export function normalizeProject(raw: unknown, existing?: Project): Project | nu
   const value = raw as Partial<Project>;
   if (typeof value.jobId !== "string" || !Array.isArray(value.entries)) return null;
   const lang: Lang = value.lang === "en" ? "en" : "cn";
-  let entries = value.entries.map(normalizeEntry).filter((item): item is GcdEntry => item !== null);
-  let prepulls = Array.isArray(value.prepulls) ? value.prepulls.map(normalizePrepull).filter((item) => item !== null) : [];
-  if (value.jobId === "ninja") {
-    // Older files put mudra and Ninjutsu in ability slots. Keep their IDs and execution order.
-    const mudra = new Set(["ninja-job-09", "ninja-job-10", "ninja-job-11", "ninja-job-15"]);
-    const early = prepulls.filter(w => mudra.has(w.actionId)).map(w => ({
-      ...w, instant: false, prepull: true, weaves: [],
-    }));
-    prepulls = prepulls.filter(w => !mudra.has(w.actionId));
-    entries = entries.flatMap(entry => {
-      const sequence: GcdEntry[] = [{ ...entry, weaves: [] }];
-      for (const weave of entry.weaves) {
-        if (mudra.has(weave.actionId)) sequence.push({
-          id: weave.id, actionId: weave.actionId, alts: weave.alts, buffSeconds: weave.buffSeconds,
-          prepull: entry.prepull, instant: false, lead: null, weaves: [],
-        });
-        else sequence[sequence.length - 1].weaves.push(weave);
-      }
-      return sequence;
-    });
-    if (early.length) entries = [
-      ...[...entries.filter(e => e.prepull), ...early].sort((a, b) => (b.lead ?? 0) - (a.lead ?? 0)),
-      ...entries.filter(e => !e.prepull),
-    ];
-  }
-  return {
+  const entries = value.entries.map(normalizeEntry).filter((item): item is GcdEntry => item !== null);
+  const prepulls = Array.isArray(value.prepulls) ? value.prepulls.map(normalizePrepull).filter((item) => item !== null) : [];
+  return migrateActionSlots({
     id: typeof value.id === "string" && value.id ? value.id : crypto.randomUUID(),
     title: typeof value.title === "string" ? value.title : "未命名",
     createdAt: timestamp(value.createdAt) ?? existing?.createdAt ?? null,
@@ -155,7 +134,91 @@ export function normalizeProject(raw: unknown, existing?: Project): Project | nu
     weaveLock: clamp(value.weaveLock, 0.4, 1.5, 0.7),
     lang,
     entries, prepulls,
+  });
+}
+
+/** Rehome actions from older skill tables without dropping their IDs, alternatives or attached abilities. */
+function migrateActionSlots(project: Project): Project {
+  const actions = actionMap(project.jobId);
+  const gcd = (id: string) => {
+    const action = actions.get(id);
+    return action && isGcd(action);
   };
+  const misplaced = project.entries.some(e => gcd(e.actionId) === false || e.weaves.some(w => gcd(w.actionId)));
+  if (!misplaced && !project.prepulls.some(w => gcd(w.actionId))) return project;
+
+  function promote({ id, actionId, alts, buffSeconds }: WeaveEntry, prepull: boolean, lead: number | null): GcdEntry {
+    return { id, actionId, alts, buffSeconds, prepull, lead, instant: false, weaves: [] };
+  }
+  const entries: GcdEntry[] = [];
+  const prepulls = project.prepulls.filter(w => !gcd(w.actionId));
+  const early = project.prepulls.filter(w => gcd(w.actionId)).map(w => promote(w, true, w.lead));
+  const original = early.length ? [
+    ...[...project.entries.filter(e => e.prepull), ...early].sort((a, b) => (b.lead ?? 0) - (a.lead ?? 0)),
+    ...project.entries.filter(e => !e.prepull),
+  ] : project.entries;
+
+  // An ability before the first GCD has no parent. Anchor that run to the pull
+  // or to the first precast, retaining any explicitly edited prepull times.
+  type OpeningAbility = { weave: WeaveEntry; lead: number | null; prepull: boolean };
+  const openings: { skills: OpeningAbility[]; before?: GcdEntry }[] = [];
+  let opening: OpeningAbility[] = [];
+  const addGcd = (entry: GcdEntry) => {
+    if (opening.length) openings.push({ skills: opening, before: entry });
+    opening = [];
+    entries.push(entry);
+    return entry;
+  };
+  const lockOf = (id: string) => {
+    const action = actions.get(id);
+    return action?.pet ? 0 : action?.animationLock || project.weaveLock;
+  };
+  for (const entry of original) {
+    let parent = entries.at(-1);
+    if (gcd(entry.actionId) !== false) {
+      parent = addGcd({ ...entry, weaves: [] });
+    } else {
+      const { id, actionId, alts, buffSeconds } = entry;
+      const weave = { id, actionId, alts, buffSeconds };
+      if (opening.length || parent?.prepull !== entry.prepull || (entry.prepull && entry.lead != null)) parent = undefined;
+      if (parent) parent.weaves.push(weave);
+      else opening.push({ weave, lead: entry.prepull ? entry.lead : null, prepull: entry.prepull });
+    }
+    let nextOffset = lockOf(entry.actionId);
+    for (const w of entry.weaves) {
+      if (gcd(w.actionId)) {
+        parent = addGcd(promote(w, entry.prepull, null));
+      } else if (parent) {
+        // Slot and offset belonged to the former parent GCD.
+        parent.weaves.push(parent.id === entry.id ? w : { ...w, slot: undefined, offset: undefined });
+      } else {
+        const offset = Math.max(nextOffset, w.offset ?? 0);
+        opening.push({ weave: w, prepull: entry.prepull, lead: entry.prepull && entry.lead != null ? entry.lead - offset : null });
+        nextOffset = offset + lockOf(w.actionId);
+      }
+    }
+  }
+  if (opening.length) openings.push({ skills: opening });
+  const precastTimes = new Map<string, number>();
+  if (openings.some(group => group.before?.prepull)) {
+    const plan = planTimeline(entries, actions, project.weaponGcd, project.linkSpellGcd ? project.weaponGcd : project.spellGcd,
+      project.weaveLock, action => action.cn, prepulls, project.level);
+    for (const item of plan.gcds) precastTimes.set(item.entry.id, -item.time);
+  }
+  for (const { skills, before } of openings) {
+    let nextLead = before?.prepull ? precastTimes.get(before.id) : undefined;
+    const standalone = new Array<PrepullAbility>(skills.length);
+    for (let i = skills.length - 1; i >= 0; i--) {
+      const { weave, lead, prepull } = skills[i];
+      const lock = lockOf(weave.actionId);
+      const automaticLead: number = nextLead == null ? (prepull ? lock : 0) : nextLead + lock;
+      nextLead = clamp(round2(lead ?? automaticLead), 0, 30, 0);
+      const { id, actionId, alts, buffSeconds, repertoire } = weave;
+      standalone[i] = { id, actionId, alts, buffSeconds, repertoire, lead: nextLead };
+    }
+    prepulls.push(...standalone);
+  }
+  return { ...project, entries, prepulls };
 }
 
 export function loadRecent(jobId: string) {

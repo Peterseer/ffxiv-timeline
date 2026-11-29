@@ -17,9 +17,7 @@ type RawAction = {
   descriptionEn: string;
   roleAction: boolean;
   hotbar: boolean;
-  fixedGcd?: number;
-  pet?: Action["pet"];
-};
+} & Pick<Action, "fixedGcd" | "usesWeaponskillGcd" | "pet">;
 
 type RawFile = {
   jobs: JobInfo[];
@@ -146,6 +144,11 @@ export function actionMap(jobId: string) {
 
 export function displayName(action: Action, lang: Lang) {
   return lang === "cn" ? action.cn : action.en;
+}
+
+export function petName(action: Action) {
+  if (action.jobId === "machinist") return action.en === "Rook Overload" ? "炮塔" : "自走人偶";
+  return "召唤兽";
 }
 
 export function buffLabel(action: Action, lang: Lang) {

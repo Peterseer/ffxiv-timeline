@@ -37,6 +37,8 @@ export type Action = {
   animationLock: number;
   /** 固定的公共复唱（印、忍术、舞步），独立于充能时间和攻速。 */
   fixedGcd?: number;
+  /** 能力技本身有独立冷却，同时会触发普通战技的公共复唱。 */
+  usesWeaponskillGcd?: boolean;
   pet?: "action" | "command";
   family?: { cn: string; en: string };
   buff: BuffInfo | null;

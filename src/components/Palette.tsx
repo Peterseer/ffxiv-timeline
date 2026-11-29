@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
-import { displayName, jobById, jobIcon, jobs } from "../lib/actions";
+import { displayName, jobById, jobIcon, jobs, petName } from "../lib/actions";
 import { castLength, fmtTime, gcdInterval, isGcd, weaveSlots } from "../lib/timing";
 import { castSpeedEffect } from "../lib/buffs";
 import { setActionDrag } from "../lib/drag";
@@ -201,8 +201,11 @@ function Preview({ action, project }: { action: Action; project: Project }) {
       cast > 0
         ? `咏唱 ${fmtTime(cast)}s，GCD ${fmtTime(span)}s，咏唱结束后还剩 ${fmtTime(free)}s，最多插入 ${slots} 个能力技。`
         : `即时 GCD，间隔 ${fmtTime(span)}s，最多插入 ${slots} 个能力技。`;
+    if (cast > 0 && slots && free < project.weaveLock) {
+      math += ` 读条结束时插入，下一个 GCD 会顺延 ${fmtTime(project.weaveLock - free)}s。`;
+    }
   } else if (action.pet) {
-    math = "在时间轴上标记召唤兽的行动时刻，不占角色的 GCD 或能力技格位。";
+    math = `在时间轴上单独标记${petName(action)}的行动时刻。`;
   } else if (action.category === "item") {
     math = `爆发药硬直 ${fmtTime(project.weaveLock)}s，强化药持续 30s。`;
   } else if (castSpeedEffect(action.descriptionCn)) {
@@ -225,7 +228,7 @@ function Preview({ action, project }: { action: Action; project: Project }) {
 }
 
 function categoryText(action: Action) {
-  if (action.pet) return action.pet === "command" ? "召唤兽指令" : "召唤兽技能";
+  if (action.pet) return petName(action) + (action.pet === "command" ? "指令" : "技能");
   if (action.category === "ability" && isGcd(action)) return "能力 · GCD";
   if (action.roleAction) return "职能";
   if (action.category === "weaponskill") return "战技";

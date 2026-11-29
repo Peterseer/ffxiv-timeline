@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { linearAxis } from "../lib/timeline-axis";
+import type { TimelineView } from "../lib/timeline-axis";
 
 export function useTimelineZoom() {
   const viewportRef = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const frame = useRef<HTMLDivElement>(null);
+  const layoutRef = useRef<TimelineView | null>(null);
   const [zoom, setZoom] = useState(1);
   const desired = useRef(1);
   const rendered = useRef(1);
-  const anchor = useRef<{ x: number; y: number; chartX: number; chartY: number } | null>(null);
+  const anchor = useRef<{ x: number; y: number; chartX: number; chartY: number; onTracks: boolean } | null>(null);
 
   const zoomTo = useCallback((value: number, pointer?: { clientX: number; clientY: number }) => {
     const view = scroller.current, chart = frame.current;
@@ -16,10 +19,12 @@ export function useTimelineZoom() {
     const viewport = view.getBoundingClientRect(), bounds = chart.getBoundingClientRect();
     const x = pointer ? pointer.clientX - viewport.left : view.clientWidth / 2;
     const y = pointer ? pointer.clientY - viewport.top : view.clientHeight / 2;
-    anchor.current = {
-      x, y, chartX: (viewport.left + x - bounds.left) / rendered.current,
-      chartY: (viewport.top + y - bounds.top) / rendered.current,
-    };
+    const trackTop = chart.querySelector(".timeline-tracks")?.getBoundingClientRect().top ?? bounds.top;
+    const onTracks = viewport.top + y >= trackTop;
+    const axis = layoutRef.current?.axis ?? linearAxis;
+    anchor.current = { x, y, onTracks,
+      chartX: axis.unproject((viewport.left + x - bounds.left) / rendered.current),
+      chartY: (viewport.top + y - (onTracks ? trackTop : bounds.top)) / rendered.current };
     desired.current = next;
     setZoom(next);
   }, []);
@@ -30,8 +35,10 @@ export function useTimelineZoom() {
     if (!view || !chart || !point) return;
     anchor.current = null;
     const viewport = view.getBoundingClientRect(), bounds = chart.getBoundingClientRect();
-    view.scrollLeft += bounds.left - viewport.left + point.chartX * zoom - point.x;
-    view.scrollTop += bounds.top - viewport.top + point.chartY * zoom - point.y;
+    const axis = layoutRef.current?.axis ?? linearAxis;
+    const top = point.onTracks ? chart.querySelector(".timeline-tracks")?.getBoundingClientRect().top ?? bounds.top : bounds.top;
+    view.scrollLeft += bounds.left - viewport.left + axis.project(point.chartX) * zoom - point.x;
+    view.scrollTop += top - viewport.top + point.chartY * zoom - point.y;
   }, [zoom]);
 
   useEffect(() => {
@@ -48,5 +55,5 @@ export function useTimelineZoom() {
     return () => viewport.removeEventListener("wheel", wheel);
   }, [zoomTo]);
 
-  return { zoom, zoomTo, viewportRef, scroller, frame };
+  return { zoom, zoomTo, viewportRef, scroller, frame, layoutRef };
 }

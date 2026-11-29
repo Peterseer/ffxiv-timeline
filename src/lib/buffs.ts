@@ -7,11 +7,17 @@ const EXCLUDE = new Set([
   "军神的赞美歌",
   "放浪神的小步舞曲",
   "生杀予夺",
-  "即刻咏唱",
-  "促进",
   "纷乱箭",
   "命水",
 ]);
+
+type ChargedCastName = "Acceleration" | "Swiftcast" | "Triplecast";
+export type ChargedCast = { name: ChargedCastName; duration: number; stacks: number; priority: number };
+export const chargedCasts: Partial<Record<string, ChargedCast>> = {
+  Acceleration: { name: "Acceleration", duration: 20, stacks: 1, priority: 0 },
+  Swiftcast: { name: "Swiftcast", duration: 10, stacks: 1, priority: 1 },
+  Triplecast: { name: "Triplecast", duration: 15, stacks: 3, priority: 2 },
+};
 
 /** Wording that doesn't say "伤害提高" directly, but is still a burst or raid buff. */
 const FORCE: Record<string, { duration: number; party: boolean }> = {
@@ -45,7 +51,6 @@ const FORCE: Record<string, { duration: number; party: boolean }> = {
   百雷铳: { duration: 15, party: false },
   黑魔纹: { duration: 20, party: false },
   神速咏唱: { duration: 15, party: false },
-  三连咏唱: { duration: 15, party: false },
 };
 
 function autoBuff(text: string): { duration: number; party: boolean } | null {
@@ -84,6 +89,8 @@ export function detectBuff(cn: string, en: string, descriptionCn: string, item =
     return { duration: 30, party: false, labelCn: "强化药", labelEn: "Medicated" };
   }
   if (EXCLUDE.has(cn)) return null;
+  const charged = chargedCasts[en];
+  if (charged) return { duration: charged.duration, party: false, labelCn: cn, labelEn: en };
   const speed = castSpeedEffect(descriptionCn);
   if (speed) {
     return { duration: speed.duration, party: false, labelCn: cn, labelEn: en };

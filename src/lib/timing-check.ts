@@ -1,7 +1,8 @@
-import { castLength, gcdInterval, planTimeline, visualTimeScale, weaveSlotCenter, weaveSlots, weaveDrop, weaveRange } from "./timing.ts";
+import { castLength, gcdInterval, isGcd, planTimeline, visualTimeScale, weaveSlotCenter, weaveSlots, weaveDrop, weaveRange } from "./timing.ts";
 import type { Action, GcdEntry } from "../types";
 import { actionMap, actionsForJob } from "./actions";
 import { libraryFile, mergeLibrary, normalizeProject } from "./storage";
+import { spaceIconRows } from "./timeline-axis";
 
 function assert(cond: boolean, message: string) {
   if (!cond) throw new Error(message);
@@ -44,6 +45,16 @@ assert(weaveSlots(2.4 - 1.44, lock) === 1, "1.44 cast in 2.4 fits 1");
 assert(weaveSlots(8 - 5, lock) === 2, "even a long GCD allows at most two abilities");
 assert(weaveSlots(3.3, 0.5) === 2, "3.3s Comet at 0.5s ability lock still has two slots");
 assert(weaveSlots(2.5 - 2.5, lock) === 0, "full cast fits 0");
+assert(weaveSlots(0.24, lock) === 0 && weaveSlots(0.25, lock) === 1, "a short weave needs a press at least 0.25s before the next GCD");
+
+const doubleWeaveRow = [0, 24, 48, 72, 96].map((x, i) => ({ x, halfWidth: i % 2 ? 27 : 0 }));
+for (const zoom of [0.1, 0.6, 1, 2]) {
+  const axis = spaceIconRows([doubleWeaveRow], zoom);
+  assert((axis.project(72) - axis.project(24)) * zoom >= 54, "two fixed 48px icons retain a 6px gap");
+  for (const x of [0, 18, 24, 48, 67, 72, 96, 110]) {
+    assert(Math.abs(axis.unproject(axis.project(x)) - x) < 0.0001, "drag positions map back to the original time");
+  }
+}
 
 const entries: GcdEntry[] = [
   { id: "a", actionId: "hs", prepull: true, lead: 1.75, instant: false, buffSeconds: null, weaves: [] },
@@ -276,6 +287,40 @@ function placed(id: string, actionId: string, offset?: number) {
   return { id, actionId, buffSeconds: null, offset };
 }
 
+const fireIV = "blackmage-job-20", xeno = "blackmage-job-26";
+const swift = "blackmage-role-04", triple = "blackmage-job-23";
+const shortWeave = run("blackmage", [gcd("fire4", fireIV, [placed("swift", swift)]), gcd("instantFire4", fireIV), gcd("hardcast", fireIV)]);
+const fireWindow = shortWeave.gcds[0];
+assert(fireWindow.action.cn === "炽炎" && fireWindow.cast === 2 && fireWindow.span === 2.5 && fireWindow.slots === 1, "Fire IV has one short weave");
+assert(fireWindow.weaves[0].time === 2 && fireWindow.clip === 0.2 && shortWeave.gcds[1].time === 2.7, "0.7s of lock across a 0.5s tail clips 0.2s");
+assert(shortWeave.gcds[1].cast === 0 && shortWeave.gcds[1].span === 2.5 && shortWeave.gcds[2].cast === 2, "woven Swiftcast makes exactly the next cast instant");
+assert(weaveDrop(fireWindow, 0, lock, "swift")?.offset === 2 && weaveDrop(fireWindow, 3, lock, "swift")?.offset === 2.25, "Fire IV press limits");
+assert(weaveDrop(fireWindow, 2.1, lock) === null && weaveSlots(0.24, lock) === 0, "short weave cannot accept another ability or a press after the queue cutoff");
+const swiftLine = shortWeave.buffs.find(b => b.sourceId === "swift");
+assert(swiftLine?.start === 2 && swiftLine.end === 2.7, "Swiftcast line runs from its press to the spell it affects");
+const blackPre = (entries: GcdEntry[], effects: ReturnType<typeof ability>[]) =>
+  planTimeline(entries, blmActions, 2.5, 2.5, lock, a => a.cn, effects);
+const both = blackPre(sequence(xeno, fireIV, fireIV, fireIV, fireIV, fireIV), [ability("triple", triple), ability("swift", swift)]);
+assert(both.gcds.map(g => g.cast).join(",") === "0,0,0,0,0,2", "native instant skips both buffs and the effects pay for separate casts");
+assert(both.buffs.find(b => b.sourceId === "swift")?.end === 2.5 && both.buffs.find(b => b.sourceId === "triple")?.end === 10, "Swiftcast and Triplecast stack endpoints");
+for (const [effect, seconds] of [[swift, 10], [triple, 15]] as const) {
+  const expired = blackPre(sequence(fireIV), [{ ...ability("buff", effect), lead: seconds }]);
+  assert(expired.gcds[0].cast === 2 && expired.buffs[0].end === 0, "cast buff expires at its deadline: " + effect);
+}
+const manual = blackPre([{ ...gcd("forced", fireIV), instant: true }, gcd("real", fireIV), gcd("later", fireIV)], [ability("swift", swift)]);
+assert(manual.gcds.map(g => g.cast).join(",") === "0,0,2", "a manually instant spell preserves Swiftcast");
+const red = actionMap("redmage"), accel = "redmage-job-16";
+for (const spell of ["redmage-job-03", "redmage-job-05", "redmage-job-06", "redmage-job-24", "redmage-job-29", "redmage-job-30"]) {
+  const rdm = planTimeline(sequence("redmage-job-18", "redmage-job-07", "redmage-job-35", spell, spell), red, 2.5, 2.5, lock, a => a.cn, [ability("accel", accel)]);
+  assert(rdm.gcds.map(g => g.cast).join(",") === "2,2,0,0,5", "Acceleration filters spells and their upgrades: " + spell);
+  assert(rdm.buffs[0].end === rdm.gcds[3].time, "Acceleration ends on the eligible spell");
+}
+const overlap = planTimeline(sequence("redmage-job-29", "redmage-job-18", "redmage-job-18"), red, 2.5, 2.5, lock, a => a.cn,
+  [ability("swift", "redmage-role-04"), ability("accel", accel)]);
+assert(overlap.gcds.map(g => g.cast).join(",") === "0,0,2" && overlap.buffs.find(b => b.sourceId === "accel")?.end === 0, "Acceleration precedes Swiftcast on an eligible spell");
+const accelExpired = planTimeline(sequence("redmage-job-30"), red, 2.5, 2.5, lock, a => a.cn, [{ ...ability("accel", accel), lead: 20 }]);
+assert(accelExpired.gcds[0].cast === 5, "Acceleration expires after 20s");
+
 const nin = actionMap("ninja").get("ninja-job-01")!;
 assert(gcdInterval(nin, 2.5, 2.5, 44) === 2.5, "no ninja haste before level 45");
 assert(gcdInterval(nin, 2.5, 2.5, 45) === 2.12, "Ninja 15% haste truncates at 2.12s");
@@ -336,6 +381,51 @@ assert(weaveDrop(double, 2.5, lock, "b")?.offset === 2.25 && !weaveDrop(double, 
 
 const pet = run("scholar", [gcd("g", "scholar-job-01", [placed("e", "scholar-pet-embrace"), placed("p", "pet-command-place")])]).gcds[0];
 assert(pet.pets.length === 2 && !pet.weaves.length && pet.span === 2.5, "pet actions use the independent track");
+const reaper = actionMap("reaper");
+const slice = "reaper-job-01", enshroud = "reaper-job-24", grimSwathe = "reaper-job-13", shroudGcd = "reaper-job-25";
+for (const [id, cooldown] of [[enshroud, 5], [grimSwathe, 1]] as const) {
+  const action = reaper.get(id)!;
+  assert(action.category === "ability" && !isGcd(action) && action.recast === cooldown, action.en + " has its own ability cooldown");
+}
+const rprLoop = run("reaper", [gcd("slice", slice, [placed("shroud", enshroud), placed("swathe", grimSwathe)]), gcd("reap", shroudGcd)]);
+assert(rprLoop.gcds[0].weaves.length === 2 && rprLoop.gcds[1].time === 2.5 && rprLoop.gcds[1].span === 1.5, "Enshroud and Grim Swathe weave without introducing a GCD");
+const oldRpr = normalizeProject({ jobId: "reaper", entries: [
+  gcd("slice", slice), { ...gcd("shroud", enshroud, [placed("potion", "item-str", 1.7)]), alts: [grimSwathe], buffSeconds: 22 },
+  gcd("reap", shroudGcd),
+] })!;
+assert(oldRpr.entries.length === 2 && oldRpr.entries[0].weaves.map(w => w.id).join(",") === "shroud,potion", "preserve an old Enshroud GCD and its attached weaves in execution order");
+const [oldShroud, oldPotion] = oldRpr.entries[0].weaves;
+assert(oldShroud.alts?.[0] === grimSwathe && oldShroud.buffSeconds === 22 && oldPotion.offset == null, "preserve shroud overrides and recenter when the parent GCD changes");
+const reimport = normalizeProject(JSON.parse(JSON.stringify(oldRpr)))!;
+assert(reimport.entries[0].weaves.length === 2 && !reimport.prepulls.length, "category migration runs only once");
+const openerRpr = normalizeProject({jobId: "reaper", entries: [
+  { ...gcd("early", grimSwathe), prepull: true, lead: 4 }, gcd("atPull", enshroud), gcd("first", shroudGcd),
+]})!;
+assert(openerRpr.entries.length === 1 && openerRpr.prepulls.map(w => w.id + "/" + w.lead).join(",") === "early/4,atPull/0", "standalone abilities keep explicit prepull times and the pull boundary");
+const crowded = normalizeProject({jobId: "reaper", entries: [
+  gcd("full", slice, [placed("a","item-str"), placed("b","item-dex")]), gcd("c", enshroud), gcd("next", shroudGcd),
+]})!;
+const fullWindow = run("reaper", crowded.entries).gcds[0];
+assert(fullWindow.weaves.map(w => w.id).join(",") === "a,b,c" && fullWindow.weaves[2].clips, "keep all old abilities when the previous window is full");
+for (const [job, id, interval] of [
+  ["monk", "monk-job-04", 1], ["monk", "monk-job-11", 1], ["monk", "monk-job-18", 1], ["monk", "monk-job-30", 1],
+  ["samurai", "samurai-job-17", 2.3], ["machinist", "machinist-job-25", 2.3],
+] as const) {
+  const action = actionMap(job).get(id)!;
+  assert(action.category === "ability" && isGcd(action) && gcdInterval(action, 2.3, 2.5) === interval, action.en + " uses a player GCD");
+}
+const oldMonk = normalizeProject({jobId: "monk", entries: [gcd("punch", "monk-job-01", [
+  placed("charge","monk-job-04"), placed("strike","monk-job-05", 2.25),
+])]})!;
+assert(oldMonk.entries[1].id === "charge" && oldMonk.entries[1].weaves[0].id === "strike" && oldMonk.entries[1].weaves[0].offset == null, "promoting a charge moves following weaves onto the new GCD");
+for (const [job, attack, petSpell, command, petAbility] of [
+  ["summoner", "summoner-job-01", "summoner-job-42", "summoner-job-43", "summoner-job-44"],
+  ["machinist", "machinist-job-01", "machinist-job-30", "machinist-job-29", "machinist-job-32"],
+]) {
+  const old = normalizeProject({jobId: job, entries: [gcd("g", attack), gcd("auto", petSpell, [placed("order", command), placed("hit",petAbility)]), gcd("next", attack)]})!;
+  const { gcds } = run(job, old.entries);
+  assert(gcds.length === 2 && gcds[0].weaves[0].id === "order" && gcds[0].pets.map(p => p.id).join(",") === "auto,hit" && gcds[1].time === 2.5, "pet and player orders keep distinct tracks: " + job);
+}
 const legacy = normalizeProject({
   jobId: "ninja",
   entries: [gcd("g", nin.id, [placed("a", "ninja-job-09")])],

@@ -18,7 +18,8 @@ export function timingAdjustment(plan?: GcdPlan, weave?: WeavePlan, prepull?: Pr
       : weaveRange(plan, plan.weaves[index - 1], plan.weaves[index + 1], weave.lock);
     return {
       label: "GCD 后（秒）", current: round2(weave.time - plan.time), ...range,
-      end: { offset: round2((nextGcd?.time ?? plan.windowEnd) - plan.time), label: nextGcd ? "下个 GCD 前（秒）" : "窗口结束前（秒）" },
+      end: { offset: round2((plan.clip > 0 ? plan.weaveEnd : nextGcd?.time ?? plan.windowEnd) - plan.time),
+        label: !nextGcd ? "窗口结束前（秒）" : plan.clip > 0 ? "原定 GCD 前（秒）" : "下个 GCD 前（秒）" },
       resetLabel: weave.action.pet ? "自动位置" : "恢复居中",
     };
   }
